@@ -86,7 +86,11 @@ def _seed_terms(db, fixture):
         for pair, next_pair in zip(pairs, pairs[1:], strict=False)
     }
     default_break = breaks["1"]
-    terms = {}
+    terms, replaced_holidays = {}, {}
+    holidays = calendar_spec["holidays"]
+    if isinstance(holidays, list):
+        holidays = dict.fromkeys(holidays, "Synthetic calendar closure")
+    placeholder_day = date(2026, 10, 14)
     for form, slots in calendar_spec["ordinary_slots"].items():
         title = f"Synthetic autumn {academic_year} · {form}"
         calendar = ensure(
@@ -117,11 +121,17 @@ def _seed_terms(db, fixture):
             "term_id": term.id, "course_group_id": None,
             "starts_on": starts_on, "ends_on": ends_on,
         })
-        for day in calendar_spec["holidays"]:
-            ensure(db, m.Holiday, {"term_id": term.id, "day": date.fromisoformat(day)},
-                   name="Synthetic calendar closure")
+        if academic_year == 2026 and placeholder_day.isoformat() not in holidays:
+            placeholder = db.scalar(select(m.Holiday).filter_by(
+                term_id=term.id, day=placeholder_day, name="Synthetic calendar closure",
+            ))
+            if placeholder is not None:
+                db.delete(placeholder)
+                replaced_holidays[term.id] = placeholder_day
+        for day, name in holidays.items():
+            ensure(db, m.Holiday, {"term_id": term.id, "day": date.fromisoformat(day)}, name=name)
         terms[form] = term.id
-    return terms
+    return terms, replaced_holidays
 
 
 def _ensure_capacity(db, model, lookup, *, capacity, **values):
@@ -228,7 +238,7 @@ def populate_synthetic_demo(db, fixture, credentials, *, publish_reference=False
         elif role == "admin" and admin_id is None:
             admin_id = account.id
 
-    terms = _seed_terms(db, fixture)
+    terms, replaced_holidays = _seed_terms(db, fixture)
     term_by_group = {row["id"]: terms[row["study_form"]] for row in fixture["groups"]}
     hours = defaultdict(int)
     series_keys = {}
@@ -259,14 +269,17 @@ def populate_synthetic_demo(db, fixture, credentials, *, publish_reference=False
         ).id
 
     published = {}
-    if publish_reference:
+    if publish_reference or replaced_holidays:
         from app.scheduling.demo_reference import publish_demo_reference
 
-        published = publish_demo_reference(
+        references = publish_demo_reference(
             db, fixture, terms=terms, groups=groups,
             workloads={series_id: workload_ids[key] for series_id, key in series_keys.items()},
             rooms=rooms, actor_id=admin_id,
+            replaced_holidays=replaced_holidays, create_missing=publish_reference,
         )
+        if publish_reference:
+            published = references
     return {
         "published_versions": published,
         "terms": terms,

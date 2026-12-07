@@ -1,6 +1,6 @@
 import re
 from collections import Counter, defaultdict
-from datetime import date
+from datetime import date, time, timedelta
 from types import SimpleNamespace
 
 import pytest
@@ -19,6 +19,36 @@ def fast_demo_credentials(monkeypatch):
     # dominate this round trip. Sign-in still uses the emitted seed credentials.
     monkeypatch.setattr(demo, "secrets", SimpleNamespace(token_urlsafe=lambda _: PASSWORD))
     monkeypatch.setattr(demo, "password_hash", lambda _: HASH)
+
+
+def test_reference_schedule_covers_all_weeks_and_only_cancels_independence_day():
+    fixture = load_fixture()
+    start, end = date(2026, 9, 7), date(2026, 12, 25)
+    independence_day = date(2026, 9, 21)
+    assert fixture["term"]["starts_on"] == start.isoformat()
+    assert fixture["term"]["ends_on"] == end.isoformat()
+    assert fixture["term"]["teaching_weeks"] == 16
+    assert set(fixture["term"]["holidays"]) == {independence_day.isoformat()}
+
+    taught_weeks = defaultdict(set)
+    series = {row["id"]: row for row in fixture["series"]}
+    actual = Counter()
+    for lesson in fixture["lessons"]:
+        day = date.fromisoformat(lesson["day"])
+        pattern = series[lesson["series_id"]]
+        actual[pattern["id"], day, lesson["cancelled"]] += 1
+        if not lesson["cancelled"]:
+            taught_weeks[pattern["course_group_id"]].add((day - start).days // 7)
+
+    expected = Counter()
+    for week in range(16):
+        parity = "numerator" if week % 2 == 0 else "denominator"
+        for pattern in series.values():
+            if pattern["parity"] in {"both", parity}:
+                day = start + timedelta(weeks=week, days=pattern["weekday"])
+                expected[pattern["id"], day, day == independence_day] += 1
+    assert actual == expected
+    assert taught_weeks == {group["id"]: set(range(16)) for group in fixture["groups"]}
 
 
 def test_synthetic_demo_generates_both_timetables(client, database, fast_demo_credentials):
@@ -272,6 +302,63 @@ def test_reseeding_expands_existing_demo_without_replacing_publications(
     assert room_capacity == equipment_count == 28
 
 
+@pytest.mark.parametrize("publish_reference", [True, False])
+def test_reseeding_corrects_old_demo_holiday_without_moving_published_lessons(
+    database, fast_demo_credentials, publish_reference,
+):
+    legacy = load_fixture()
+    old_closure = date(2026, 10, 14)
+    new_holiday = date(2026, 9, 21)
+    legacy["term"]["holidays"] = [old_closure.isoformat()]
+    for lesson in legacy["lessons"]:
+        lesson["cancelled"] = lesson["day"] == old_closure.isoformat()
+    original = populate_synthetic_demo(database, legacy, {}, publish_reference=True)
+    database.commit()
+
+    def placements():
+        return {
+            (row.id, row.version_id, row.occurrence_id, row.day, row.slot,
+             row.starts_at, row.ends_at, row.room_id): row.cancelled
+            for row in database.scalars(select(m.Assignment))
+        }
+
+    before = placements()
+    assert {key[3] for key, cancelled in before.items() if cancelled} == {old_closure}
+
+    for _ in range(2):
+        populate_synthetic_demo(database, load_fixture(), {}, publish_reference=publish_reference)
+        database.commit()
+
+    after = placements()
+    assert after == {key: key[3] == new_holiday for key in before}
+    assert {(row.day, row.name) for row in database.scalars(select(m.Holiday))} == {
+        (new_holiday, "Անկախության տոն"),
+    }
+    assert {row.version_id for row in database.scalars(select(m.PublishedGroup))} == set(
+        original["published_versions"].values()
+    )
+    reports = [version.report for version in database.scalars(select(m.ScheduleVersion))]
+    assert len(reports) == 2 and all(report["complete"] for report in reports)
+    assert sum(hours["cancelled_hours"] for report in reports for hours in report["hours"]) == 38
+
+
+def test_reseeding_preserves_old_calendar_when_a_custom_schedule_uses_it(database, fast_demo_credentials):
+    legacy = load_fixture()
+    old_closure = date(2026, 10, 14)
+    legacy["term"]["holidays"] = [old_closure.isoformat()]
+    summary = populate_synthetic_demo(database, legacy, {})
+    custom = m.ScheduleVersion(term_id=summary["terms"]["present"], name="Custom draft", cohort_ids=[])
+    database.add(custom)
+    database.commit()
+
+    with pytest.raises(RuntimeError, match="the term has custom schedules"):
+        populate_synthetic_demo(database, load_fixture(), {})
+    database.rollback()
+
+    assert {row.day for row in database.scalars(select(m.Holiday))} == {old_closure}
+    assert database.get(m.ScheduleVersion, custom.id).name == "Custom draft"
+
+
 @pytest.mark.parametrize("preexisting_rooms", [0, 1, 2])
 def test_reference_publication_matches_fixture_on_separate_local_databases(
     database, client, fast_demo_credentials, preexisting_rooms,
@@ -306,6 +393,7 @@ def test_reference_publication_matches_fixture_on_separate_local_databases(
         select(
             m.CourseGroup.group_code, m.Assignment.day, m.Assignment.slot,
             m.Room.room_number, m.Workload.lesson_type, m.Assignment.cancelled,
+            m.Assignment.starts_at, m.Assignment.ends_at,
         ).select_from(m.Assignment)
         .join(m.Occurrence, m.Assignment.occurrence_id == m.Occurrence.id)
         .join(m.Workload, m.Occurrence.component_id == m.Workload.id)
@@ -315,13 +403,16 @@ def test_reference_publication_matches_fixture_on_separate_local_databases(
     series = {row["id"]: row for row in fixture["series"]}
     groups = {row["id"]: row["group_code"] for row in fixture["groups"]}
     rooms = {row["id"]: row["room_number"] for row in fixture["rooms"]}
+    pairs = {row["slot"]: row for row in fixture["pairs"]}
     expected = []
     for lesson in fixture["lessons"]:
         recurrence = series[lesson["series_id"]]
+        pair = pairs[recurrence["slot"]]
         expected.append((
             groups[recurrence["course_group_id"]], date.fromisoformat(lesson["day"]),
             recurrence["slot"], rooms.get(recurrence["room_id"]),
             recurrence["lesson_type"], lesson["cancelled"],
+            time.fromisoformat(pair["starts_at"]), time.fromisoformat(pair["ends_at"]),
         ))
     assert Counter(stored) == Counter(expected)
 
@@ -338,7 +429,7 @@ def test_reference_publication_matches_fixture_on_separate_local_databases(
         if item["reason"] == "holiday_cancelled" and not item.get("unresolved")
     )
     assert notices
-    assert notices == Counter(row for row in expected if row[-1])
+    assert notices == Counter(row[:6] for row in expected if row[5])
 
 
 def test_campus_copies_add_independent_faculties_rooms_and_workloads(
