@@ -1,9 +1,10 @@
 import hashlib
 import json
+from collections import defaultdict
 
 from fastapi import HTTPException
 from fastapi.encoders import jsonable_encoder
-from sqlalchemy import inspect, select, true
+from sqlalchemy import false, inspect, select, true
 from sqlalchemy.orm import Session
 
 from app.accounts.roles import LECTURER
@@ -17,7 +18,9 @@ def record(row):
     )
 
 
-def current_assignments(db: Session):
+def current_assignments(db: Session, *conditions):
+    """Published lessons, optionally narrowed in SQL (by date range, term or cohort)
+    so the cost follows the relevant publication, not every term ever published."""
     return db.execute(
         select(m.Assignment, m.Workload)
         .join(m.Occurrence, m.Assignment.occurrence_id == m.Occurrence.id)
@@ -27,6 +30,7 @@ def current_assignments(db: Session):
             (m.PublishedGroup.version_id == m.Assignment.version_id)
             & (m.PublishedGroup.course_group_id == m.Workload.course_group_id),
         )
+        .where(*conditions)
     ).all()
 
 
@@ -93,14 +97,14 @@ def build_snapshot(
         snapshot[key] = [
             record(row) for row in db.scalars(select(model).order_by(model.id))
         ]
-    equipment = list(db.scalars(select(m.RoomEquipment)))
+    equipment = defaultdict(list)
+    for item in db.scalars(select(m.RoomEquipment)):
+        equipment[item.room_id].append(item.equipment_type_id)
     study_forms = dict(db.execute(select(m.Major.id, m.Major.study_form)).all())
     for group in snapshot["groups"]:
         group["study_form"] = study_forms[group["major_id"]]
     for room in snapshot["rooms"]:
-        room["equipment_ids"] = [
-            e.equipment_type_id for e in equipment if e.room_id == room["id"]
-        ]
+        room["equipment_ids"] = equipment.get(room["id"], [])
     snapshot["teachers"] = [
         {"id": a.id, "role": a.role, "is_active": a.is_active}
         for a in db.scalars(select(m.Account).where(m.Account.role == LECTURER))
@@ -143,7 +147,12 @@ def build_snapshot(
     snapshot["closures"] = [e for e in events if e["kind"] == "closure"]
     snapshot["overrides"] = overrides
     snapshot["external"] = []
-    for assignment, component in current_assignments(db):
+    for assignment, component in current_assignments(
+        db,
+        m.Assignment.day >= term.starts_on,
+        m.Assignment.day <= term.ends_on,
+        m.Assignment.cancelled == false(),
+    ):
         if (
             component.term_id == term.id
             and component.course_group_id in version.cohort_ids
