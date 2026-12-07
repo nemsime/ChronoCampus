@@ -2,6 +2,7 @@ import threading
 from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import select
+from sqlalchemy.orm import Session
 from test_workflow import campus as campus  # noqa: PLC0414
 from test_workflow import detail, draft
 
@@ -116,7 +117,9 @@ def test_retry_snapshot_reused_and_revision_change_terminal(
     assert row.snapshot_created_at == snapshot_time and row.input_hash == original_hash
     job = db.get(BackgroundJob, job.id)
     job.available_at = datetime.now(UTC) - timedelta(seconds=1)
+    # A catalog change that alters the solver inputs makes the snapshot stale.
     db.get(m.DataRevision, 1).revision += 1
+    campus["room"].capacity += 5
     db.commit()
     third = claim_job(db.bind, "generation", "owner3")
     execute_claim(db.bind, third)
@@ -151,6 +154,7 @@ def test_catalog_change_after_claim_rejects_result(admin_client, campus):
     claim = claim_job(db.bind, "generation", "owner")
     claim, _, _, _, _ = prepare(db.bind, claim)
     db.get(m.DataRevision, 1).revision += 1
+    campus["room"].capacity += 5  # changes the solver inputs
     db.commit()
     assert apply_result(db.bind, claim, {"assignments": [], "status": "UNKNOWN"})
     db.expire_all()
@@ -298,3 +302,43 @@ def test_room_stability_reaches_worker_and_idempotency_check(admin_client, campu
     claim = claim_job(db.bind, "generation", "owner")
     _, request, _, _, _ = prepare(db.bind, claim)
     assert request["snapshot"]["room_stability"] is False
+
+
+def test_input_error_during_preparation_fails_once_with_its_reason(
+    admin_client, campus, monkeypatch
+):
+    from fastapi import HTTPException
+
+    db = campus["db"]
+    version = draft(admin_client, campus)
+    run = enqueue(admin_client, version)
+
+    def no_workload(*args, **kwargs):
+        raise HTTPException(422, "no_workload")
+
+    monkeypatch.setattr("app.jobs.generation.build_snapshot", no_workload)
+    execute_claim(db.bind, claim_job(db.bind, "generation", "owner"))
+    db.expire_all()
+    row = db.get(m.GenerationRun, run["id"])
+    assert row.status == "failed" and row.result == {"error": "no_workload"}
+    assert db.get(ActiveGeneration, version["id"]) is None
+
+
+def test_unrelated_catalog_revision_does_not_discard_a_run(admin_client, campus, monkeypatch):
+    db = campus["db"]
+    version = draft(admin_client, campus)
+    run = enqueue(admin_client, version)
+    from app.jobs.process import run_solver
+
+    def solve_while_catalog_changes(*args, **kwargs):
+        # Another administrator edits something outside this draft's inputs.
+        with Session(db.bind) as other:
+            other.get(m.DataRevision, 1).revision += 1
+            other.commit()
+        return run_solver(*args, **kwargs)
+
+    monkeypatch.setattr("app.jobs.generation.run_solver", solve_while_catalog_changes)
+    execute_claim(db.bind, claim_job(db.bind, "generation", "owner"))
+    db.expire_all()
+    assert db.get(m.GenerationRun, run["id"]).status == "complete"
+    assert detail(admin_client, version)["assignments"]

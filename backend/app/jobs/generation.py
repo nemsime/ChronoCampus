@@ -186,6 +186,23 @@ def _terminal(db, claim, run, status, *, error_code=None, result=None):
     return True
 
 
+def inputs_unchanged(db, version, run, revision):
+    """Whether the run's snapshot still describes the solver inputs.
+
+    The global data revision advances on any catalog edit or publication, including
+    ones unrelated to this draft (another term, another faculty's rooms). Only a
+    changed comparison hash of a freshly built snapshot makes the run stale.
+    """
+    if run.snapshot["data_revision"] == revision:
+        return True
+    try:
+        current = build_snapshot(db, version)
+    except HTTPException:
+        return False
+    current["room_stability"] = run.snapshot.get("room_stability", True)
+    return comparison_hash(current) == run.comparison_hash
+
+
 def prepare(engine, claim):
     with Session(engine, expire_on_commit=False) as db:
         revision = lock_revision(db, changed=False)
@@ -206,7 +223,7 @@ def prepare(engine, claim):
         if (
             version.status != "draft"
             or version.revision != run.source_revision
-            or (run.snapshot and run.snapshot["data_revision"] != revision)
+            or (run.snapshot and not inputs_unchanged(db, version, run, revision))
         ):
             _terminal(db, claim, run, "stale", error_code="stale_inputs")
             db.commit()
@@ -278,7 +295,7 @@ def apply_result(engine, claim, result):
         elif (
             version.status != "draft"
             or version.revision != run.source_revision
-            or revision != run.snapshot["data_revision"]
+            or not inputs_unchanged(db, version, run, revision)
         ):
             _terminal(db, claim, run, "stale", error_code="stale_inputs", result=result)
         else:
@@ -321,6 +338,19 @@ def apply_result(engine, claim, result):
         return True
 
 
+def is_input_error(error):
+    """Errors that a retry with the same inputs would repeat."""
+    return isinstance(error, (ValueError, KeyError)) or (
+        isinstance(error, HTTPException) and 400 <= error.status_code < 500)
+
+
+def failure_code(error):
+    """The domain reason for an input error (no_workload, ...), else solver_failed."""
+    if isinstance(error, HTTPException) and isinstance(error.detail, str):
+        return error.detail
+    return "solver_failed"
+
+
 def record_failure(engine, claim, error, *, deterministic=False):
     with Session(engine) as db:
         lock_revision(db, changed=False)
@@ -331,7 +361,7 @@ def record_failure(engine, claim, error, *, deterministic=False):
         if job.cancel_requested_at:
             _terminal(db, claim, run, "cancelled")
         elif deterministic:
-            _terminal(db, claim, run, "failed", error_code="solver_failed")
+            _terminal(db, claim, run, "failed", error_code=failure_code(error))
         else:
             if not retry_job(db, claim, "generation_failed"):
                 raise OwnershipLost("generation_ownership_lost")
@@ -365,7 +395,7 @@ def execute_claim(engine, claim, *, shutdown=None):
             engine,
             claim,
             error,
-            deterministic=isinstance(error, (ValueError, KeyError)),
+            deterministic=is_input_error(error),
         )
         return
     finally:
