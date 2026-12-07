@@ -136,12 +136,18 @@ Sign in to the local app as **synthetic-admin-523@example.invalid**. Use the
 password from that machine's ignored **backend/.synthetic-demo-credentials.json**.
 Every installation gets the same 840 fictional Armenian-named students,
 26 lecturers, two deans, and two administrators. The demo has 13 cohorts,
-23 rooms, and two published timetables with 2,464 dated lessons. The
-notification bell shows the same calendar cancellations. Passwords are
-generated locally. Rerun the seed to add the new students and increase demo
-capacity in an existing installation while keeping its passwords and published
-timetables. The seed reports a conflict if a demo cohort already has a different
-publication.
+23 rooms, and two published timetables spanning 17 teaching weeks from
+1 September through 25 December 2026, including the partial week of
+1–4 September. Of the 2,599 dated lesson entries, 19
+are cancelled for Independence Day on 21 September. The notification bell
+shows these cancellations and the hours require no makeup.
+[Armenian law on holidays and remembrance days](https://www.arlis.am/hy/acts/233309)
+
+Passwords are generated locally. Rerunning the seed on an older demo adds
+the partial week and corrects the placeholder October holiday. The existing
+demo lesson dates, times, and passwords are preserved. If the old demo term
+has custom schedules, the seed reports a conflict before committing the
+calendar changes.
 
 Physical Education is a whole-cohort class for years 1 and 2, with two
 distinct weekdays per teaching week and no assigned lecturer or room.
