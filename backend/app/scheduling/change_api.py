@@ -358,23 +358,39 @@ def save_once(db, version, occurrence_id, body, actor, request_id=None):
     if blocking:
         raise HTTPException(409, dict(code="schedule_conflict", issues=blocking))
     if existing:
-        event = m.ScheduleChangeEvent(
-            version_id=identifier,
-            kind="one_time_move",
-            starts_on=existing.day,
-            ends_on=existing.day,
-            cohort_ids=[
-                db.get(
-                    m.Workload, db.get(m.Occurrence, occurrence_id).component_id
-                ).course_group_id
-            ],
-            reason=body.reason,
-            created_by=actor.id,
-            request_id=request_id,
+        override = db.scalar(
+            select(m.LessonOverride).where(
+                m.LessonOverride.version_id == identifier,
+                m.LessonOverride.occurrence_id == occurrence_id,
+            )
         )
-        db.add(event)
-        db.flush()
-        remember(db, version, event, existing)
+        previous = override and db.get(m.ScheduleChangeEvent, override.event_id)
+        if previous is not None and previous.kind == "one_time_move":
+            # Moving an already moved lesson again: one event keeps the original
+            # date with the latest reason (and request), instead of a second event
+            # dated on the intermediate day and an orphaned first one.
+            previous.reason = body.reason
+            previous.request_id = request_id
+        elif previous is None or request_id is not None:
+            # The override of a closure makeup stays with its closure; an applied
+            # lecturer request is still recorded so publication can mark it implemented.
+            event = m.ScheduleChangeEvent(
+                version_id=identifier,
+                kind="one_time_move",
+                starts_on=existing.day,
+                ends_on=existing.day,
+                cohort_ids=[
+                    db.get(
+                        m.Workload, db.get(m.Occurrence, occurrence_id).component_id
+                    ).course_group_id
+                ],
+                reason=body.reason,
+                created_by=actor.id,
+                request_id=request_id,
+            )
+            db.add(event)
+            db.flush()
+            remember(db, version, event, existing)
         db.delete(existing)
         db.flush()
     db.add(assignment_model(identifier, moved))

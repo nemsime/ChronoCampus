@@ -204,6 +204,11 @@ def test_one_time_move_keeps_earliest_original_and_rejects_conflict(client, revi
         select(m.LessonOverride).where(m.LessonOverride.version_id == version["id"])
     )
     assert override.original["day"] == "2026-09-07"
+    # One event per moved lesson, dated on the original day, with the latest reason.
+    events = list(db.scalars(select(m.ScheduleChangeEvent).where(
+        m.ScheduleChangeEvent.version_id == version["id"])))
+    assert [(e.id, str(e.starts_on), e.reason) for e in events] == [
+        (override.event_id, "2026-09-07", "Second move")]
     assert (
         client.post(
             path(version) + f"/assignments/{target.occurrence_id}/once", json=body

@@ -72,9 +72,17 @@ def remember(db, version, event, assignment):
                 original=record(assignment),
             )
         )
-    else:
-        # Preserve the earliest original placement even after subsequent edits.
+    elif event.kind == "closure" and existing.event_id != event.id:
+        # The earliest original placement is kept. A closure takes the override over:
+        # the lesson now needs a closure makeup. A one-time move it replaces explained
+        # only this lesson, so it is removed instead of being left without a lesson.
+        previous = db.get(m.ScheduleChangeEvent, existing.event_id)
         existing.event_id = event.id
+        db.flush()
+        if previous is not None and previous.kind == "one_time_move" and not db.scalar(
+            select(m.LessonOverride.id).where(m.LessonOverride.event_id == previous.id).limit(1)
+        ):
+            db.delete(previous)
     db.flush()
 
 
