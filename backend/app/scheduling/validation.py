@@ -96,7 +96,9 @@ def time_errors(snapshot, assignment, component, context) -> list[str]:
     config = snapshot["calendar"]
     if day not in context["days"][component["course_group_id"]]:
         errors.append("outside_teaching_period")
-    for closure in snapshot.get("closures", []):
+    # A holiday-cancelled lesson does not take place, so a closure over the same
+    # date has nothing to close (and that lesson needs no makeup).
+    for closure in () if assignment.get("cancelled") else snapshot.get("closures", []):
         if (component["course_group_id"] in closure["cohort_ids"]
                 and as_date(closure["starts_on"]) <= day <= as_date(closure["ends_on"])):
             errors.append("teaching_closed")
@@ -161,7 +163,7 @@ def occupancy_errors(snapshot, assignment, component, context, *, room=True, peo
             errors.append("cancellation_not_permitted")
     if cancelled:
         return errors
-    # Same rules as rule_applies_to_resource(), read from per-resource indexes.
+    # Rules of the lecturer or the room, read from per-resource indexes.
     rules = {}
     if teacher_id is not None:
         rules.update((id(rule), rule) for rule in context["unavailable_teacher"].get(teacher_id, ()))
@@ -267,6 +269,10 @@ def validate(snapshot: dict, assignments: list[dict]) -> dict:
             )
             issues.extend({"component_id": component["id"], "code": code} for code in codes)
     required_makeup = {o["occurrence_id"] for o in snapshot.get("overrides", [])}
+    # A lesson lost to a closure is made up in a week that already has its regular
+    # lessons, so closure makeups do not count towards the two-PE-lessons-a-week cap.
+    closure_makeups = {o["occurrence_id"] for o in snapshot.get("overrides", [])
+                       if o.get("event_kind") == "closure"}
     for assignment in assignments:
         identifier = assignment["occurrence_id"]
         if identifier not in occurrences or identifier in seen:
@@ -282,7 +288,8 @@ def validate(snapshot: dict, assignments: list[dict]) -> dict:
             daily = component["id"], day
             weekly = component["id"], week_index(snapshot["term"]["starts_on"], day)
             pe_days[daily] += 1
-            pe_weeks[weekly] += 1
+            if identifier not in closure_makeups:
+                pe_weeks[weekly] += 1
             if pe_days[daily] > 1:
                 errors.append("pe_same_day")
             if pe_weeks[weekly] > 2:

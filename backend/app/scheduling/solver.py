@@ -66,6 +66,10 @@ class Candidate:
     resources: tuple
     preference_cost: int
     pe_week: int | None = None
+    # Weekdays the series uses elsewhere that are not teaching days in this member's
+    # week (a partial first week, a non-exempt holiday, a closure). When the series
+    # pattern falls on one of them, this member may take any slot of its own week.
+    loose: frozenset = frozenset()
 
     def assignment(self):
         return {
@@ -81,6 +85,22 @@ class Candidate:
                 "pinned",
             )
         }
+
+
+def follows(candidate, pattern):
+    """Whether `candidate` may be chosen when its series uses `pattern`."""
+    return candidate.pattern == pattern or (
+        pattern[0] == candidate.pattern[0] and pattern[1] in candidate.loose)
+
+
+def series_agree(a, b):
+    """Whether two members of one series can both be chosen under one series pattern.
+
+    Both follow it exactly, or one sits on a weekday the other's week lacks, or both
+    deviate because the pattern weekday is missing from both of their weeks.
+    """
+    return (follows(a, b.pattern) or follows(b, a.pattern)
+            or (a.pattern[0] == b.pattern[0] and bool(a.loose & b.loose)))
 
 
 def series_weeks(count: int, weeks: list[int]):
@@ -147,6 +167,18 @@ def candidates_for(snapshot, room_limit=None, components=None, unlimited=frozens
     disruptions = {d["occurrence_id"]: d for d in snapshot.get("disruptions", [])}
     holidays = {str(h["day"]) for h in snapshot["holidays"]}
     exempt = term["holiday_policy"] == "exempt"
+    holiday_dates = {as_date(h["day"]) for h in snapshot["holidays"]}
+    closures = [(set(c["cohort_ids"]), as_date(c["starts_on"]), as_date(c["ends_on"]))
+                for c in snapshot.get("closures", [])]
+    regular_days = {}
+
+    def regular(group_id, day, days):
+        """Whether a recurring lesson of this cohort can take place on `day` at all."""
+        key = group_id, day
+        if key not in regular_days:
+            regular_days[key] = day in days and not (day in holiday_dates and not exempt) and not any(
+                group_id in cohorts and start <= day <= end for cohorts, start, end in closures)
+        return regular_days[key]
     room_stability = snapshot.get("room_stability", True)
     occurrences_by_component = defaultdict(list)
     for occurrence in snapshot["occurrences"]:
@@ -219,7 +251,7 @@ def candidates_for(snapshot, room_limit=None, components=None, unlimited=frozens
         time_checks = {}
 
         def evaluate(option, room, pattern, identifier, pinned, series_index,
-                     found, rejected, fast):
+                     found, rejected, fast, loose=frozenset()):
             """Append a Candidate for one option or count its rejection codes."""
             room_id = option["room_id"]
             if fast:
@@ -259,6 +291,7 @@ def candidates_for(snapshot, room_limit=None, components=None, unlimited=frozens
                     resources,
                     int((has_t or has_r) and not (ok_t or ok_r)),
                     week_index(term["starts_on"], option["day"]) if is_pe else None,
+                    loose,
                 )
             )
 
@@ -268,6 +301,17 @@ def candidates_for(snapshot, room_limit=None, components=None, unlimited=frozens
         ):
             # A pin or makeup has no recurring pattern and only affects its own date.
             series_patterns = []
+            # Per alternative and member: weekdays this series can use in other weeks
+            # but not in the member's own week. Without them a partial first week
+            # (a term starting on Wednesday) or one holiday Monday would rule that
+            # weekday out for the whole series.
+            loose_by = []
+            for sequence in alternatives:
+                present = [frozenset(weekday for weekday in config["weekdays"]
+                                     if regular(group_id, anchor + timedelta(weeks=week, days=weekday), days))
+                           for week in sequence]
+                used = frozenset().union(*present)
+                loose_by.append([intern(used - weekdays) for weekdays in present])
             for index in range(len(alternatives[0])):
                 occurrence = occurrences[offset + index]
                 identifier = occurrence["id"]
@@ -350,7 +394,7 @@ def candidates_for(snapshot, room_limit=None, components=None, unlimited=frozens
                                         (option_index, weekday, slot, room_id)
                                         if room_stability else (option_index, weekday, slot),
                                         identifier, False, series_index, found, rejected,
-                                        (common, room_part),
+                                        (common, room_part), loose_by[option_index][index],
                                     )
                                 if unsuitable:
                                     # Counted for diagnostics without per-date room checks.
@@ -368,7 +412,8 @@ def candidates_for(snapshot, room_limit=None, components=None, unlimited=frozens
                     reasons[identifier] = [
                         {"code": "emergency_extra_permission_required"}
                     ]
-                if room_stability and not pinned and identifier not in disruptions:
+                member_loose = any(loose[index] for loose in loose_by)
+                if room_stability and not pinned and identifier not in disruptions and not member_loose:
                     series_patterns.append((identifier, {c.pattern for c in found}))
             # Distinguish a proven local room-pattern failure from a search timeout.
             if len(series_patterns) > 1:
@@ -404,6 +449,9 @@ def metrics(selected, weights, snapshot):
         elif resource.startswith("teacher:"):
             teacher_gaps += gap
     for (resource, week), counts in weekly_counts.items():
+        # Days without lessons count as zero, so with any free day this is the
+        # busiest day's load: the objective spreads lessons over the week rather
+        # than concentrating them to create free days (a deliberate policy).
         counts += [0] * max(0, len(snapshot["calendar"]["weekdays"]) - len(counts))
         balance += (max(counts) - min(counts)) * weights.get(
             resource.removeprefix("student:"), 1
@@ -471,8 +519,9 @@ class Occupancy:
     """Incremental index of chosen candidates with the exact rules of compatible().
 
     A candidate fits when its occurrence is not yet placed, no chosen candidate holds
-    one of its resources at the same date and slot, its series has no other recurring
-    pattern, and a PE component keeps distinct days and at most two lessons per week.
+    one of its resources at the same date and slot, it agrees with every chosen member
+    of its series (series_agree), and a PE component keeps distinct days and at most
+    two lessons per week.
     """
 
     def __init__(self, items=()):
@@ -480,6 +529,7 @@ class Occupancy:
         self.cells = defaultdict(list)
         self.series = defaultdict(Counter)
         self.series_members = defaultdict(list)
+        self.loose_members = defaultdict(list)
         self.pe = defaultdict(list)
         for item in items:
             self.add(item)
@@ -492,9 +542,14 @@ class Occupancy:
             if len(same_week) >= 2 or any(other.day == candidate.day for other in same_week):
                 return False
         if candidate.pattern:
+            # Members without loose weekdays are counted per pattern: one check per
+            # distinct pattern instead of one per member.
             chosen = self.series.get(candidate.series)
-            if chosen and any(count and pattern != candidate.pattern
+            if chosen and any(count and not follows(candidate, pattern)
                               for pattern, count in chosen.items()):
+                return False
+            if any(not series_agree(candidate, other)
+                   for other in self.loose_members.get(candidate.series, ())):
                 return False
         cells = self.cells
         return not any(cells.get((candidate.day, candidate.slot, resource))
@@ -522,7 +577,7 @@ class Occupancy:
                     found[id(other)] = other
         if candidate.pattern:
             for other in self.series_members.get(candidate.series, ()):
-                if other.pattern and other.pattern != candidate.pattern:
+                if other.pattern and not series_agree(candidate, other):
                     found[id(other)] = other
         for resource in candidate.resources:
             for other in self.cells.get((candidate.day, candidate.slot, resource), ()):
@@ -534,7 +589,10 @@ class Occupancy:
         for resource in candidate.resources:
             self.cells[candidate.day, candidate.slot, resource].append(candidate)
         if candidate.pattern:
-            self.series[candidate.series][candidate.pattern] += 1
+            if candidate.loose:
+                self.loose_members[candidate.series].append(candidate)
+            else:
+                self.series[candidate.series][candidate.pattern] += 1
             self.series_members[candidate.series].append(candidate)
         if candidate.pe_week is not None:
             self.pe[candidate.component_id, candidate.pe_week].append(candidate)
@@ -544,7 +602,10 @@ class Occupancy:
         for resource in candidate.resources:
             self.cells[candidate.day, candidate.slot, resource].remove(candidate)
         if candidate.pattern:
-            self.series[candidate.series][candidate.pattern] -= 1
+            if candidate.loose:
+                self.loose_members[candidate.series].remove(candidate)
+            else:
+                self.series[candidate.series][candidate.pattern] -= 1
             self.series_members[candidate.series].remove(candidate)
         if candidate.pe_week is not None:
             self.pe[candidate.component_id, candidate.pe_week].remove(candidate)
@@ -803,9 +864,14 @@ def constraint_search(pools, snapshot, weights, seed, deadline, progress=None, i
     # a recurring pattern then selects exactly one candidate on each regular date.
     # Reuse that Boolean across weeks; partial cases retain dated decision variables.
     common = {}
+    # Members with loose weekdays may leave the series pattern, so they keep dated
+    # variables; the shared pattern Boolean applies to the other members.
+    loose_member = {identifier for identifier, pool in pools.items()
+                    if any(c.loose for c in pool)}
+    deviations = []
     if len(incumbent) == len(pools) and snapshot.get("room_stability", True):
-        for pool in pools.values():
-            if pool and pool[0].pattern is not None:
+        for identifier, pool in pools.items():
+            if pool and pool[0].pattern is not None and identifier not in loose_member:
                 key = pool[0].series
                 choices = {c.pattern for c in pool}
                 common[key] = choices if key not in common else common[key] & choices
@@ -813,7 +879,9 @@ def constraint_search(pools, snapshot, weights, seed, deadline, progress=None, i
         choices = []
         for candidate in pool:
             key = (candidate.series, candidate.pattern)
-            recurring = candidate.series in common and candidate.pattern is not None
+            loose = identifier in loose_member and candidate.pattern is not None
+            recurring = (candidate.series in common and candidate.pattern is not None
+                         and not loose)
             if recurring and candidate.pattern not in common[candidate.series]:
                 continue
             if recurring and key in patterns:
@@ -832,13 +900,18 @@ def constraint_search(pools, snapshot, weights, seed, deadline, progress=None, i
                 pe_weeks[candidate.component_id, candidate.pe_week].append(variable)
             for resource in candidate.resources:
                 occupancy[resource, candidate.day, candidate.slot].append(variable)
-            if candidate.pattern is not None and not recurring:
+            if loose:
+                if candidate.series not in common and key not in patterns:
+                    patterns[key] = model.new_bool_var(f"p{len(patterns)}")
+                deviations.append((candidate, variable))
+            elif candidate.pattern is not None and not recurring:
                 if key not in patterns:
                     patterns[key] = model.new_bool_var(f"p{len(patterns)}")
                 model.add(variable <= patterns[key])
         if pool and pool[0].pinned:
             model.add(sum(choices) == 1)
-        elif pool and (pool[0].pattern is None or pool[0].series not in common):
+        elif pool and (pool[0].pattern is None or pool[0].series not in common
+                       or identifier in loose_member):
             model.add(sum(choices) <= 1)
     for variables in pe_days.values():
         model.add_at_most_one(variables)
@@ -849,6 +922,18 @@ def constraint_search(pools, snapshot, weights, seed, deadline, progress=None, i
         series[key].append(variable)
     for variables in series.values():
         model.add_at_most_one(variables)
+    # A loose member follows the chosen series pattern, or any slot of its own week
+    # when that pattern's weekday is missing there (see follows()).
+    by_series = defaultdict(list)
+    for (key, pattern) in patterns:
+        by_series[key].append(pattern)
+    for candidate, variable in deviations:
+        allowed = [patterns[candidate.series, pattern] for pattern in by_series[candidate.series]
+                   if follows(candidate, pattern)]
+        if allowed:
+            model.add(variable <= sum(allowed))
+        else:
+            model.add(variable == 0)
     occupied = {}
     for key, variables in occupancy.items():
         model.add_at_most_one(variables)

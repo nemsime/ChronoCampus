@@ -10,6 +10,16 @@ from app.scheduling.solver import Candidate, Occupancy, candidates_for, generate
 from app.scheduling.validation import validate
 
 
+def agree(a, b):
+    """Some series pattern lets both members be chosen (written out over all patterns)."""
+    def allows(member, pattern):
+        return member.pattern == pattern or (
+            member.pattern[0] == pattern[0] and pattern[1] in member.loose)
+    options = {a.pattern, b.pattern} | {(a.pattern[0], weekday) + a.pattern[2:]
+                                       for weekday in a.loose | b.loose}
+    return any(allows(a, pattern) and allows(b, pattern) for pattern in options)
+
+
 def naive_compatible(candidate, selected):
     """The original pairwise rule, kept as the specification of Occupancy.fits()."""
     pe_weekly_count = 0
@@ -22,7 +32,7 @@ def naive_compatible(candidate, selected):
             if candidate.day == other.day or pe_weekly_count >= 2:
                 return False
         if (candidate.series == other.series and candidate.pattern and other.pattern
-                and candidate.pattern != other.pattern):
+                and not agree(candidate, other)):
             return False
         if (candidate.day == other.day and candidate.slot == other.slot
                 and set(candidate.resources).intersection(other.resources)):
@@ -41,6 +51,7 @@ def random_candidate(rng, identifier):
         resources=tuple(rng.sample(["room:1", "room:2", "teacher:1", "student:a", "student:b"],
                                    rng.randint(0, 3))),
         preference_cost=identifier, pe_week=rng.choice([0, 1]) if pe else None,
+        loose=rng.choice([frozenset(), frozenset(), frozenset({1}), frozenset({0, 1})]),
     )
 
 
