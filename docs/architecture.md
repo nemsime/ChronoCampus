@@ -13,6 +13,16 @@ A modular monolith with separate execution processes: one FastAPI API, one gener
 
 CP-SAT keeps intersecting resource and subgroup constraints explicit. Greedy/local search provides a fast incumbent and comparison baseline, but cannot reliably recover from difficult global choices. Both use the same candidates and validator. OR-Tools solves our university model rather than defining its rules.
 
+### Large campuses
+
+Cost grows with lessons × candidate rooms, so the solver bounds each factor rather than the campus:
+
+- **Indexed checks.** Validation and candidate construction look up availability rules, published lessons and conflicts by date and resource instead of scanning every row, and evaluate date/slot rules once per pair rather than once per room. Greedy construction keeps an incremental occupancy index (`Occupancy`). These are exact: on the demo inputs candidates, greedy choices, metrics and validation reports are identical to the previous implementation.
+- **Room cap.** Each workload keeps at most `ROOM_CANDIDATE_LIMIT` (16) suitable rooms: no specialist room it does not need, smallest adequate capacity, and among interchangeable rooms the least requested so far. No current demo workload has more than 14 suitable rooms, so today's inputs are unaffected. A capped workload the greedy construction cannot place gets every suitable room back before the search (`room_candidates.widened_workloads` in the result).
+- **Neighbourhood search.** Inputs above `CP_CANDIDATE_LIMIT` (250,000 candidates) are not solved as one CP-SAT model, whose peak memory (about 2.7 KB per candidate) would exceed `SOLVER_MEMORY_MB`. The greedy timetable is improved one or two cohorts at a time: their lessons are re-optimised with the usual CP-SAT phases while all other lessons stay fixed as occupied rooms, lecturers and audiences. A neighbourhood result is kept only if the whole-campus score (coverage, cohort windows, balance, preferences) does not get worse, so hard constraints and priorities are unchanged. The most windowed cohorts are visited first; a longer term `search_seconds` lets more cohorts be revisited.
+
+`python -m scripts.scale_benchmark --scale 1 2 4 8 16` (from `backend`) clones the synthetic demo campus and reports time, peak memory, unplaced lessons, validation issues and cohort windows for each size.
+
 The stored seed, snapshot, dependency versions, single solver worker, and hash support replay. Exact optimization results under a wall-clock cutoff may vary with machine load. Search budget excludes candidate preparation; both durations are reported. A complete solution may still violate soft preferences.
 
 ## Persistence
