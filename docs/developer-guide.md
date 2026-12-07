@@ -135,6 +135,6 @@ API не запускает расчёт в своём потоке и не сб
 
 ## Archived frontend and UTC timestamps
 
-The maintained frontend is `frontend/src/system/`, loaded through `src/main.tsx` and `src/App.tsx`. The former Figma prototype is archived outside `src/` in [frontend/legacy](../frontend/legacy/README.md); it is excluded from the active build and checks.
+The maintained frontend is `frontend/src/system/`, loaded through `src/main.tsx` and `src/App.tsx`.
 
 Python application timestamps are timezone-aware UTC. Use `app.db.utc.utc_now()` for the host clock. Queue and recovery code use the database clock and normalize its result with `as_utc()`. ORM timestamp columns use `UTCDateTime`, which converts to naive UTC only at the storage boundary to preserve the existing SQL Server schema and restores UTC awareness on reads. Historical naive timestamps are interpreted as UTC. No database migration is needed for this conversion.

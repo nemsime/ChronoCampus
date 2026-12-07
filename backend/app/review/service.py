@@ -70,6 +70,7 @@ def version_view(db, version, scope):
     hours = [row for row in report.get("hours", []) if row.get("component_id") in component_ids]
     issues = [row for row in report.get("issues", [])
               if ("occurrence_id" not in row or row["occurrence_id"] in occurrence_ids)
+              and ("component_id" not in row or row["component_id"] in component_ids)
               and ("course_group_id" not in row or row["course_group_id"] in cohorts)]
     unresolved = len([identifier for identifier in report.get("unplaced_occurrences", [])
                       if identifier in occurrence_ids])

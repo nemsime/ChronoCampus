@@ -5,7 +5,7 @@ from conftest import HASH, PASSWORD
 from sqlalchemy import select
 
 from app.db import models as m
-from app.scheduling.router import execute_run
+from app.jobs.generation import execute_run
 
 
 @pytest.fixture

@@ -155,17 +155,27 @@ for **Synthetic autumn 2026 · present** and another for
 publication so that each member's localhost starts with identical placements.
 Changes made after seeding stay in that member's local database.
 
+To try a larger university, add **--copies N** (for example
+`seed-demo-synthetic --inputs-only --copies 8`). Copies 2…N are independent
+campuses with their own faculties (code suffix **-C2**, **-C3**, …), building,
+rooms, lecturers, cohorts and workloads; the calendar, subjects and equipment
+are shared. Copies have no published timetable: generate them in **Planner**,
+either all cohorts at once or one faculty per draft. Their student accounts are
+created only with **--copy-students**, because hashing thousands of passwords
+takes minutes and students do not affect planning. Measured generation times
+for up to 32 copies are in [architecture](docs/architecture.md#large-campuses).
+
 ## Prepare and publish a semester
 
 1. In **University**, manage People, Academic structure, Rooms & equipment and Subjects through their searchable tabs.
 2. In **Semester setup**, choose a semester. Under **Calendar & dates**, configure its calendar, semester boundaries and explicit **teaching periods**. Exam months remain inside semester boundaries but outside teaching periods. Confirm hours per lesson and teaching-week count. Shared calendar edits affect every linked semester.
 3. Under **Teaching load**, enter subject, cohort/subgroup, lecturer, lesson type, semester hours, assessment and equipment. Use **Availability & exceptions** for unavailable intervals, preferences and allowed extra slots. Semester-specific rows are scoped to the selected semester; shared availability shows overlapping intervals.
 4. In **Planner**, choose **Create draft** and follow Semester → Groups → Review → Generate. Review the selected scope and input totals; solver method and seed are under advanced settings. The saved draft opens on its timetable with a compact result summary. Generation does not publish.
-5. Use **Review issues** for missing hours and unresolved lessons. Move or pin lessons; each change runs the same hard-constraint validation. Advanced generation settings allow regeneration, retaining pins. Changed inputs invalidate a running result instead of overwriting newer work. A finished run can still leave a partial timetable.
+5. Use **Review issues** for missing hours and unresolved lessons. Move or pin lessons; each change runs the same hard-constraint validation. Advanced generation settings allow regeneration, retaining pins. A change to the draft or to its inputs invalidates a running result instead of overwriting newer work; unrelated catalog edits and publications do not. A finished run can still leave a partial timetable.
 6. A dean can inspect the draft in **Timetables**, compare it with the current publication, and submit suggestions. In **Suggestions**, the administrator can check feasibility, accept or reject, apply an accepted change manually in Planner, and link the implemented version. Suggestions never edit the timetable themselves.
 7. Publish a complete valid draft. Students and lecturers see their latest published schedule. Create a new draft for subsequent changes. Personal notes follow the same lesson occurrence when it moves.
 
-Holiday cancellations count separately from delivered hours and need no makeup. Emergency cancellations require an explicitly permitted extra slot on the original date. Permission never overrides room, teacher, or student conflicts.
+Holiday cancellations count separately from delivered hours and need no makeup, even when a closure later covers the same date. Lessons removed by a closure must be made up; a Physical Education makeup may be a third PE lesson in its week, but never a second one on the same day. Emergency cancellations require an explicitly permitted extra slot on the original date. Permission never overrides room, teacher, or student conflicts.
 
 ## Recovery and deployment
 
@@ -240,4 +250,4 @@ Live acceptance: administrator login, generation and publication, student/lectur
 - `frontend/src/system`: active interface through `App.tsx`. Earlier prototype components outside this import graph are retained as reference and are not mounted.
 - [Requirements](docs/requirements.md), [architecture](docs/architecture.md), [Git workflow](skills/repo-workflow/SKILL.md).
 
-Archived design source is labeled in [frontend/legacy](frontend/legacy/README.md). Original Word timetable samples are described in [source documents](docs/source-documents.md).
+Original Word timetable samples are described in [source documents](docs/source-documents.md).

@@ -104,11 +104,15 @@ def authorized(scope):
         if not scope["student_group_confirmed"]:
             return false()
         practical = W.c.small_group_id.is_(None)
-        lab = W.c.lab_group_id.is_(None)
         if scope["small_group_id"] is not None:
             practical = or_(practical, W.c.small_group_id == scope["small_group_id"])
-            if scope["lab_group_id"] is not None:
-                lab = or_(lab, W.c.lab_group_id == scope["lab_group_id"])
+        if scope["lab_group_id"] is None:
+            # Roster import assigns practical subgroups only. Until a lab group is
+            # assigned, show every lab the student may belong to (labs inside the
+            # own subgroup and the cohort's independent labs), as the non-strict
+            # rule does, instead of hiding all labs.
+            return and_(predicate, practical)
+        lab = or_(W.c.lab_group_id.is_(None), W.c.lab_group_id == scope["lab_group_id"])
         return and_(predicate, practical, lab)
     if scope["small_group_id"]:
         same_small = W.c.small_group_id == scope["small_group_id"]
@@ -273,9 +277,18 @@ def published_schedule(request: Request, response: Response, values: dict = Depe
     return consistent(db, request, response, read)
 
 
+def pair_label(slot, hours):
+    """The academic hours a pair covers ("3–4" for pair 2 of two-hour pairs)."""
+    if not hours:
+        return str(slot)
+    first, last = (slot - 1) * hours + 1, slot * hours
+    return str(first) if first == last else f"{first}–{last}"
+
+
 def grid_configuration(calendar, occupied_slots=()):
     """Calendar-derived display metadata, including extra slots actually in use."""
     ordinary = calendar.get("ordinary_slots", 0)
+    hours = calendar.get("academic_hours_per_lesson") or None
     numbers = sorted(set(range(1, ordinary + 1)) | set(occupied_slots))
     slots = []
     for number in numbers:
@@ -283,9 +296,10 @@ def grid_configuration(calendar, occupied_slots=()):
             start, end = lesson_slot(calendar, number)
         except (ValueError, KeyError, TypeError):
             continue
-        slots.append({"slot": number, "starts_at": start, "ends_at": end})
+        slots.append({"slot": number, "starts_at": start, "ends_at": end,
+                      "label": pair_label(number, hours)})
     return {"weekdays": calendar.get("weekdays", []), "ordinary_slots": ordinary,
-            "slots": slots}
+            "academic_hours_per_lesson": hours, "slots": slots}
 
 
 def facets(db, scope, version_id=None):

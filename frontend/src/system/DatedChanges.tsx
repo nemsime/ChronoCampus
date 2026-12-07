@@ -3,6 +3,7 @@ import { api, Row } from "./api";
 import { dateLabel, ErrorBox, useAction } from "./common";
 import { suggestionStatusKey } from "./Suggestions";
 import { useLanguage } from "./i18n";
+import { pairLabel } from "./timetableLabels";
 
 export function useDatedChangesEnabled() {
   const [enabled, setEnabled] = useState(false);
@@ -22,7 +23,7 @@ export function LecturerRequestForm({ lesson, slots, onSaved }: { lesson: Row; s
       event.preventDefault(); const form = event.currentTarget; const f = new FormData(form);
       void run(async () => { await api("/lecturer/change-requests", "POST", { version_id: lesson.version_id, occurrence_id: lesson.occurrence_id, proposed_day: f.get("day"), proposed_slot: Number(f.get("slot")), reason: f.get("reason") }); setSent(true); form.reset(); onSaved(); });
     }}><label>{t("replacementDay")}<input type="date" name="day" required /></label>
-      <label>{t("slot")}<select name="slot" defaultValue={lesson.slot}>{(slots.length ? slots : [{slot: lesson.slot}]).map(s => <option key={s.slot} value={s.slot}>{s.slot * 2 - 1}–{s.slot * 2}</option>)}</select></label>
+      <label>{t("slot")}<select name="slot" defaultValue={lesson.slot}>{(slots.length ? slots : [{slot: lesson.slot}]).map(s => <option key={s.slot} value={s.slot}>{s.label ?? pairLabel(s.slot)}</option>)}</select></label>
       <label>{t("changeReason")}<textarea name="reason" required minLength={1} maxLength={500} /></label>
       <button disabled={busy || sent}>{t("submitChangeRequest")}</button>
     </form></details>;

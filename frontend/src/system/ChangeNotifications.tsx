@@ -3,12 +3,13 @@ import { ArrowLeft, ArrowRight, Bell, CalendarDays, CheckCheck, MapPin } from "l
 import { Account, api, Row } from "./api";
 import { dateLabel, Dialog, ErrorBox } from "./common";
 import { useLanguage } from "./i18n";
+import { pairLabel } from "./timetableLabels";
 
 export function notificationKey(row: Row) {
   return [row.version_id, row.occurrence_id, row.day, row.slot, row.room_id, row.reason].join(":");
 }
 export function publishedChanges(semesters: Row[]): Row[] {
-  return semesters.flatMap(s => s.exceptions.filter((r: Row) => !r.unresolved).map((r: Row) => ({ ...r, term: s.term, version_id: s.version_id })))
+  return semesters.flatMap(s => s.exceptions.filter((r: Row) => !r.unresolved).map((r: Row) => ({ ...r, term: s.term, version_id: s.version_id, hours_per_pair: s.grid?.academic_hours_per_lesson })))
     .sort((a,b) => b.day.localeCompare(a.day) || b.version_id-a.version_id || a.occurrence_id-b.occurrence_id);
 }
 
@@ -22,9 +23,9 @@ export function ChangeDrawer({ rows, onClose, read = [], onRead, onReadAll, erro
     {selected ? <>
       <button type="button" className="link notification-back" onClick={() => setSelected(null)}><ArrowLeft size={15}/>{t("allTimetableChanges")}</button>
       <div className="notification-detail"><span className="notification-kind">{t(`template_${selected.reason}`)}</span><h3>{selected.subject}</h3><p>{selected.teacher && `${selected.teacher} · `}{t(selected.lesson_type)}</p><p>{selected.group}{selected.small_group && ` · ${t("small_group_id")} ${selected.small_group}`}{selected.lab_group && ` · ${t("lab_group_id")} ${selected.lab_group}`}</p>
-        <div className="notification-placement"><CalendarDays size={18} aria-hidden="true"/><div><small>{t(selected.cancelled || selected.unresolved ? "day" : "replacementDay")}</small><strong>{dateLabel(selected.day,lang)}</strong><span>{t("pair")} {selected.slot*2-1}–{selected.slot*2}{selected.starts_at && ` · ${String(selected.starts_at).slice(0,5)}–${String(selected.ends_at).slice(0,5)}`}</span></div></div>
+        <div className="notification-placement"><CalendarDays size={18} aria-hidden="true"/><div><small>{t(selected.cancelled || selected.unresolved ? "day" : "replacementDay")}</small><strong>{dateLabel(selected.day,lang)}</strong><span>{t("pair")} {pairLabel(selected.slot, selected.hours_per_pair)}{selected.starts_at && ` · ${String(selected.starts_at).slice(0,5)}–${String(selected.ends_at).slice(0,5)}`}</span></div></div>
         {selected.room && <div className="notification-placement"><MapPin size={18} aria-hidden="true"/><div><small>{t("room_id")}</small><strong>{selected.room}</strong></div></div>}
-        {selected.original?.day && <div className="notification-original"><small>{t("template_original")}</small><p>{dateLabel(selected.original.day,lang)} · {t("pair")} {selected.original.slot*2-1}–{selected.original.slot*2}{selected.original.room && ` · ${t("room_id")} ${selected.original.room}`}</p></div>}
+        {selected.original?.day && <div className="notification-original"><small>{t("template_original")}</small><p>{dateLabel(selected.original.day,lang)} · {t("pair")} {pairLabel(selected.original.slot, selected.hours_per_pair)}{selected.original.room && ` · ${t("room_id")} ${selected.original.room}`}</p></div>}
         {selected.change_reason && <div className="notification-reason"><small>{t("changeReason")}</small><p>{selected.change_reason}</p></div>}
         {selected.inferred && <p className="muted">{t("template_inferred")}</p>}
       </div>
@@ -32,7 +33,7 @@ export function ChangeDrawer({ rows, onClose, read = [], onRead, onReadAll, erro
       {!!rows.length && onReadAll && <button className="link notification-read-all" type="button" onClick={onReadAll}><CheckCheck size={16}/>{t("markChangesRead")}</button>}
       {!rows.length && !error && !loading && <div className="notification-empty"><Bell size={28} aria-hidden="true"/><h3>{t("semesterNoChanges")}</h3></div>}
       <div className="notification-items">{rows.map(row => <button type="button" key={notificationKey(row)} className={`notification-item${read.includes(notificationKey(row)) ? " is-read" : ""}`} onClick={() => { setSelected(row); onRead?.(row); }}>
-        <span className="notification-dot" aria-hidden="true"/><span className="notification-item-copy"><span className="notification-item-meta"><span>{t(`template_${row.reason}`)}</span><time dateTime={row.day}>{dateLabel(row.day,lang)}</time></span><strong>{row.subject}</strong><span>{row.teacher && `${row.teacher} · `}{t("pair")} {row.slot*2-1}–{row.slot*2}{row.room && ` · ${t("room_id")} ${row.room}`}</span>{row.change_reason && <span className="notification-preview">{row.change_reason}</span>}</span><ArrowRight size={16} aria-hidden="true"/>
+        <span className="notification-dot" aria-hidden="true"/><span className="notification-item-copy"><span className="notification-item-meta"><span>{t(`template_${row.reason}`)}</span><time dateTime={row.day}>{dateLabel(row.day,lang)}</time></span><strong>{row.subject}</strong><span>{row.teacher && `${row.teacher} · `}{t("pair")} {pairLabel(row.slot, row.hours_per_pair)}{row.room && ` · ${t("room_id")} ${row.room}`}</span>{row.change_reason && <span className="notification-preview">{row.change_reason}</span>}</span><ArrowRight size={16} aria-hidden="true"/>
       </button>)}</div>
     </>}
   </Dialog>;

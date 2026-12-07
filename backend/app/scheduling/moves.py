@@ -36,8 +36,9 @@ def move_candidate(db, version, occurrence_id, body):
         raise HTTPException(409, "manual_holiday_move")
     candidates = [record(a) for a in rows if a.occurrence_id != occurrence_id] + [moved]
     report = validate(snapshot, candidates)
+    # Issues without an occurrence (pe_missing, teaching_week_count_mismatch,
+    # configuration_unconfirmed, ...) come from the catalog, not from placements:
+    # no move can cause or fix them, so they do not block one.
     blocking = [issue for issue in report["issues"]
-                if issue["code"] != "configuration_unconfirmed"
-                and ("occurrence_id" not in issue or occurrence_id in (
-                    issue["occurrence_id"], issue.get("other_occurrence_id")))]
+                if occurrence_id in (issue.get("occurrence_id"), issue.get("other_occurrence_id"))]
     return existing, moved, report, blocking

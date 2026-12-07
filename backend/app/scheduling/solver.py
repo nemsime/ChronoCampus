@@ -1,5 +1,7 @@
 """Two-week pattern search with stable dated occurrences and independent validation."""
 
+import ctypes
+import gc
 import random
 import time
 from collections import Counter, defaultdict
@@ -17,15 +19,38 @@ from app.calendar.rules import (
     lesson_slot,
     minutes,
     resource_rule_matches,
-    rule_applies_to_resource,
     teaching_dates,
     week_index,
     window_count,
 )
-from app.scheduling.validation import placement_errors, validate, validation_context
+from app.scheduling.validation import (
+    occupancy_errors,
+    placement_errors,
+    room_static_errors,
+    time_errors,
+    validate,
+    validation_context,
+)
+
+# Candidate rooms kept per workload, best fit first. A campus where no workload has
+# more suitable rooms than this is solved exactly as before; on larger campuses the
+# remaining rooms are restored for any workload the construction could not place.
+ROOM_CANDIDATE_LIMIT = 16
+# Largest candidate count solved as one CP-SAT model. Today's campuses (about 210k)
+# stay below it; larger inputs are optimised by neighbourhood search, which keeps the
+# solver inside its memory limit (about 2.7 KB of peak memory per candidate).
+CP_CANDIDATE_LIMIT = 250_000
+# Neighbourhood size (candidates, about one or two cohorts) and the least time it gets:
+# small models build in under a second, so most of each slice is spent solving.
+NEIGHBOURHOOD_CANDIDATES = 60_000
+NEIGHBOURHOOD_MIN_SECONDS = 8.0
+ROOM_TYPE_PREFERENCE = {
+    "practical": {"classroom": 0, "language_lab": 1, "lab": 2},
+    "lab": {"lab": 0, "language_lab": 1},
+}
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class Candidate:
     occurrence_id: int
     component_id: int
@@ -41,6 +66,10 @@ class Candidate:
     resources: tuple
     preference_cost: int
     pe_week: int | None = None
+    # Weekdays the series uses elsewhere that are not teaching days in this member's
+    # week (a partial first week, a non-exempt holiday, a closure). When the series
+    # pattern falls on one of them, this member may take any slot of its own week.
+    loose: frozenset = frozenset()
 
     def assignment(self):
         return {
@@ -58,6 +87,22 @@ class Candidate:
         }
 
 
+def follows(candidate, pattern):
+    """Whether `candidate` may be chosen when its series uses `pattern`."""
+    return candidate.pattern == pattern or (
+        pattern[0] == candidate.pattern[0] and pattern[1] in candidate.loose)
+
+
+def series_agree(a, b):
+    """Whether two members of one series can both be chosen under one series pattern.
+
+    Both follow it exactly, or one sits on a weekday the other's week lacks, or both
+    deviate because the pattern weekday is missing from both of their weeks.
+    """
+    return (follows(a, b.pattern) or follows(b, a.pattern)
+            or (a.pattern[0] == b.pattern[0] and bool(a.loose & b.loose)))
+
+
 def series_weeks(count: int, weeks: list[int]):
     whole, remainder = divmod(count, len(weeks))
     series = [[weeks] for _ in range(whole)]
@@ -72,32 +117,113 @@ def series_weeks(count: int, weeks: list[int]):
     return series
 
 
-def candidates_for(snapshot):
+def candidate_rooms(component, rooms, context, limit, demand=None, lessons=0):
+    """Statically suitable rooms (in catalog order), the unsuitable ones, and whether
+    the suitable list was cut to `limit` rooms.
+
+    The cut keeps the best fit: no specialist room a lesson does not need, then the
+    smallest adequate capacity. Among equally fitting rooms it keeps the ones the
+    workloads processed so far requested least (`demand`, lessons per room), so the
+    cap shares interchangeable rooms out evenly instead of crowding a few of them.
+    """
+    suitable, unsuitable = [], []
+    for room in rooms:
+        errors = room_static_errors(component, room, context)
+        (unsuitable if errors else suitable).append((room, errors))
+    rooms_ok = [room for room, _ in suitable]
+    if not limit or len(rooms_ok) <= limit:
+        return rooms_ok, unsuitable, False
+    size = context["sizes"][component["id"]]
+    preference = ROOM_TYPE_PREFERENCE.get(component["lesson_type"], {})
+    needed = set(component["equipment_ids"])
+    demand = demand if demand is not None else Counter()
+
+    def fit(room):
+        return (preference.get(room["room_type"], 0), room["capacity"] - size,
+                len(context["room_equipment"][room["id"]] - needed),
+                demand[room["id"]], room["id"])
+
+    chosen = sorted(rooms_ok, key=fit)[:limit]
+    for room in chosen:
+        demand[room["id"]] += lessons / limit
+    keep = {room["id"] for room in chosen}
+    return [room for room in rooms_ok if room["id"] in keep], unsuitable, True
+
+
+def candidates_for(snapshot, room_limit=None, components=None, unlimited=frozenset()):
+    """Candidate placements per occurrence.
+
+    room_limit caps the rooms considered per workload (None keeps every suitable room);
+    workloads in `unlimited` ignore the cap. `components` restricts the build to those
+    workload IDs. Returns pools, reasons, leaf weights and the set of capped workloads.
+    """
     context = validation_context(snapshot)
     by_occurrence, reasons, weights = {}, {}, {}
+    capped = set()
     term, config = snapshot["term"], snapshot["calendar"]
     first = as_date(term["starts_on"])
     anchor = first - timedelta(days=first.weekday())
     pins = {p["occurrence_id"]: p for p in snapshot["pins"]}
     disruptions = {d["occurrence_id"]: d for d in snapshot.get("disruptions", [])}
-    holidays = {h["day"] for h in snapshot["holidays"]}
+    holidays = {str(h["day"]) for h in snapshot["holidays"]}
+    exempt = term["holiday_policy"] == "exempt"
+    holiday_dates = {as_date(h["day"]) for h in snapshot["holidays"]}
+    closures = [(set(c["cohort_ids"]), as_date(c["starts_on"]), as_date(c["ends_on"]))
+                for c in snapshot.get("closures", [])]
+    regular_days = {}
+
+    def regular(group_id, day, days):
+        """Whether a recurring lesson of this cohort can take place on `day` at all."""
+        key = group_id, day
+        if key not in regular_days:
+            regular_days[key] = day in days and not (day in holiday_dates and not exempt) and not any(
+                group_id in cohorts and start <= day <= end for cohorts, start, end in closures)
+        return regular_days[key]
     room_stability = snapshot.get("room_stability", True)
-    for component in snapshot["workloads"]:
-        occurrences = sorted(
-            (
-                o
-                for o in snapshot["occurrences"]
-                if o["component_id"] == component["id"]
-            ),
-            key=lambda o: o["ordinal"],
+    occurrences_by_component = defaultdict(list)
+    for occurrence in snapshot["occurrences"]:
+        occurrences_by_component[occurrence["component_id"]].append(occurrence)
+    preferred_teacher, preferred_room = defaultdict(list), defaultdict(list)
+    for rule in snapshot["availability"]:
+        if rule["kind"] == "preferred":
+            if rule["teacher_id"] is not None:
+                preferred_teacher[rule["teacher_id"]].append(rule)
+            if rule["room_id"] is not None:
+                preferred_room[rule["room_id"]].append(rule)
+    dates_by_group, slots_by_day, iso, times = {}, {}, {}, {}
+    room_checks, room_preferences = {}, {}
+    # Millions of candidates on a large campus: share equal tuples and strings.
+    shared = {}
+
+    def intern(value):
+        return shared.setdefault(value, value)
+    room_resource = {room["id"]: f"room:{room['id']}" for room in snapshot["rooms"]}
+    room_demand = Counter()
+
+    def preference_state(rules, day, start, end):
+        """(any rule active on this date, any active rule containing the lesson)."""
+        active = [r for r in rules if as_date(r["starts_on"]) <= day <= as_date(r["ends_on"])]
+        return bool(active), any(
+            resource_rule_matches(r, snapshot, day, start, end)
+            and minutes(r["from_time"]) <= minutes(start)
+            and minutes(end) <= minutes(r["until_time"])
+            for r in active
         )
+
+    for component in snapshot["workloads"]:
+        if components is not None and component["id"] not in components:
+            continue
+        occurrences = sorted(occurrences_by_component[component["id"]], key=lambda o: o["ordinal"])
         is_pe = component["lesson_type"] == "pe"
         teacher_id = component["teacher_id"]
-        room_ids = [None] if is_pe else [room["id"] for room in snapshot["rooms"]]
         leaves = audience_leaves(snapshot, component)
         weights.update(leaves)
-        days = teaching_dates(snapshot, component["course_group_id"])
-        weeks = sorted({week_index(term["starts_on"], day) for day in days})
+        group_id = component["course_group_id"]
+        if group_id not in dates_by_group:
+            days_list = teaching_dates(snapshot, group_id)
+            dates_by_group[group_id] = (set(days_list), sorted(
+                {week_index(term["starts_on"], day) for day in days_list}))
+        days, weeks = dates_by_group[group_id]
         if not weeks or len(weeks) != config["teaching_weeks"]:
             for occurrence in occurrences:
                 by_occurrence[occurrence["id"]] = []
@@ -109,138 +235,185 @@ def candidates_for(snapshot):
                     }
                 ]
             continue
+        if is_pe:
+            rooms, unsuitable = [None], []
+        else:
+            limit = None if component["id"] in unlimited else room_limit
+            rooms, unsuitable, was_capped = candidate_rooms(
+                component, snapshot["rooms"], context, limit, room_demand, len(occurrences))
+            if was_capped:
+                capped.add(component["id"])
+        unsuitable_codes = Counter(code for _, errors in unsuitable for code in errors)
+        people = tuple(f"student:{leaf}" for leaf in leaves)
+        if teacher_id is not None:
+            people += (f"teacher:{teacher_id}",)
+        teacher_rules = preferred_teacher.get(teacher_id, ()) if teacher_id is not None else ()
+        time_checks = {}
+
+        def evaluate(option, room, pattern, identifier, pinned, series_index,
+                     found, rejected, fast, loose=frozenset()):
+            """Append a Candidate for one option or count its rejection codes."""
+            room_id = option["room_id"]
+            if fast:
+                errors = sorted(set(fast[0]).union(fast[1](room)))
+            else:
+                errors = placement_errors(snapshot, option, component, context)
+            if errors:
+                rejected.update(errors)
+                return
+            cancelled = option.get("cancelled", False)
+            resources = ()
+            if not cancelled:
+                resources = people if room_id is None else intern(people + (room_resource[room_id],))
+            day = as_date(option["day"])
+            start, end = str(option["starts_at"])[:5], str(option["ends_at"])[:5]
+            has_t, ok_t = preference_state(teacher_rules, day, start, end) if teacher_rules else (False, False)
+            if room_id is not None and preferred_room.get(room_id):
+                key = (room_id, day, start, end)
+                if key not in room_preferences:
+                    room_preferences[key] = preference_state(preferred_room[room_id], day, start, end)
+                has_r, ok_r = room_preferences[key]
+            else:
+                has_r, ok_r = False, False
+            found.append(
+                Candidate(
+                    identifier,
+                    component["id"],
+                    option["day"] if fast else str(option["day"]),
+                    option["slot"],
+                    start,
+                    end,
+                    room_id,
+                    cancelled,
+                    bool(pinned),
+                    intern(f"{component['id']}:{series_index}"),
+                    None if pattern is None else intern(pattern),
+                    resources,
+                    int((has_t or has_r) and not (ok_t or ok_r)),
+                    week_index(term["starts_on"], option["day"]) if is_pe else None,
+                    loose,
+                )
+            )
+
         offset = 0
         for series_index, alternatives in enumerate(
             series_weeks(len(occurrences), weeks)
         ):
             # A pin or makeup has no recurring pattern and only affects its own date.
             series_patterns = []
+            # Per alternative and member: weekdays this series can use in other weeks
+            # but not in the member's own week. Without them a partial first week
+            # (a term starting on Wednesday) or one holiday Monday would rule that
+            # weekday out for the whole series.
+            loose_by = []
+            for sequence in alternatives:
+                present = [frozenset(weekday for weekday in config["weekdays"]
+                                     if regular(group_id, anchor + timedelta(weeks=week, days=weekday), days))
+                           for week in sequence]
+                used = frozenset().union(*present)
+                loose_by.append([intern(used - weekdays) for weekdays in present])
             for index in range(len(alternatives[0])):
                 occurrence = occurrences[offset + index]
                 identifier = occurrence["id"]
                 found, rejected = [], Counter()
                 pinned = pins.get(identifier)
-                options = []
+                any_option = False
                 if pinned:
-                    options = [(None, pinned)]
+                    any_option = True
+                    evaluate({**pinned, "occurrence_id": identifier}, None, None, identifier,
+                             pinned, series_index, found, rejected, None)
                 elif identifier in disruptions:
                     day = as_date(disruptions[identifier]["original_day"])
-                    for slot in allowed_slots(
-                        snapshot, component["course_group_id"], day
-                    ):
+                    for slot in allowed_slots(snapshot, group_id, day):
                         if slot <= config["ordinary_slots"]:
                             continue
                         start, end = lesson_slot(config, slot)
-                        for room_id in room_ids:
-                            options.append(
-                                (
-                                    None,
-                                    {
-                                        "occurrence_id": identifier,
-                                        "day": day.isoformat(),
-                                        "slot": slot,
-                                        "starts_at": start,
-                                        "ends_at": end,
-                                        "room_id": room_id,
-                                        "cancelled": False,
-                                    },
-                                )
-                            )
+                        any_option = any_option or bool(rooms or unsuitable)
+                        for room in rooms:
+                            option = {
+                                "occurrence_id": identifier,
+                                "day": day.isoformat(),
+                                "slot": slot,
+                                "starts_at": start,
+                                "ends_at": end,
+                                "room_id": None if room is None else room["id"],
+                                "cancelled": False,
+                            }
+                            evaluate(option, room, None, identifier, False, series_index,
+                                     found, rejected, None)
+                        rejected.update(unsuitable_codes)
                 else:
                     for option_index, sequence in enumerate(alternatives):
                         for weekday in config["weekdays"]:
-                            day = anchor + timedelta(
-                                weeks=sequence[index], days=weekday
-                            )
+                            day = anchor + timedelta(weeks=sequence[index], days=weekday)
                             if day not in days:
                                 continue
-                            for slot in allowed_slots(
-                                snapshot, component["course_group_id"], day
-                            ):
-                                start, end = lesson_slot(config, slot)
-                                for room_id in room_ids:
-                                    options.append(
-                                        (
-                                            (option_index, weekday, slot, room_id)
-                                            if room_stability else (option_index, weekday, slot),
-                                            {
-                                                "day": day.isoformat(),
-                                                "slot": slot,
-                                                "starts_at": start,
-                                                "ends_at": end,
-                                                "room_id": room_id,
-                                                "cancelled": day.isoformat() in holidays
-                                                and term["holiday_policy"] == "exempt",
-                                            },
-                                        )
+                            if day not in iso:
+                                iso[day] = day.isoformat()
+                            day_text = iso[day]
+                            cancelled = day_text in holidays and exempt
+                            slot_key = (group_id, day)
+                            if slot_key not in slots_by_day:
+                                slots_by_day[slot_key] = allowed_slots(snapshot, group_id, day)
+                            for slot in slots_by_day[slot_key]:
+                                if slot not in times:
+                                    times[slot] = lesson_slot(config, slot)
+                                start, end = times[slot]
+                                base = {
+                                    "occurrence_id": identifier,
+                                    "day": day_text,
+                                    "slot": slot,
+                                    "starts_at": start,
+                                    "ends_at": end,
+                                    "room_id": None,
+                                    "cancelled": cancelled,
+                                }
+                                check = (day, slot)
+                                if check not in time_checks:
+                                    # Everything except the room: period, closure, slot,
+                                    # holiday, lecturer and audience occupancy.
+                                    time_checks[check] = time_errors(snapshot, base, component, context) + \
+                                        occupancy_errors(snapshot, base, component, context, room=False)
+                                common = time_checks[check]
+
+                                def room_part(room, base=base, cancelled=cancelled):
+                                    if room is None:
+                                        return ()
+                                    key = (base["day"], base["starts_at"], base["ends_at"], room["id"], cancelled)
+                                    if key not in room_checks:
+                                        room_checks[key] = occupancy_errors(
+                                            snapshot, {**base, "room_id": room["id"]}, component,
+                                            context, people=False)
+                                    return room_checks[key]
+
+                                for room in rooms:
+                                    room_id = None if room is None else room["id"]
+                                    option = {**base, "room_id": room_id}
+                                    evaluate(
+                                        option, room,
+                                        (option_index, weekday, slot, room_id)
+                                        if room_stability else (option_index, weekday, slot),
+                                        identifier, False, series_index, found, rejected,
+                                        (common, room_part), loose_by[option_index][index],
                                     )
-                for pattern, option in options:
-                    option = {**option, "occurrence_id": identifier}
-                    errors = placement_errors(snapshot, option, component, context)
-                    if errors:
-                        rejected.update(errors)
-                        continue
-                    room_id = option["room_id"]
-                    resources = ()
-                    if not option.get("cancelled"):
-                        resources = tuple(f"student:{leaf}" for leaf in leaves)
-                        if teacher_id is not None:
-                            resources += (f"teacher:{teacher_id}",)
-                        if room_id is not None:
-                            resources += (f"room:{room_id}",)
-                    preferences = [
-                        r
-                        for r in snapshot["availability"]
-                        if r["kind"] == "preferred"
-                        and rule_applies_to_resource(r, teacher_id, room_id)
-                        and as_date(r["starts_on"])
-                        <= as_date(option["day"])
-                        <= as_date(r["ends_on"])
-                    ]
-                    penalty = int(
-                        bool(preferences)
-                        and not any(
-                            resource_rule_matches(
-                                r,
-                                snapshot,
-                                option["day"],
-                                option["starts_at"],
-                                option["ends_at"],
-                            )
-                            and minutes(r["from_time"]) <= minutes(option["starts_at"])
-                            and minutes(option["ends_at"]) <= minutes(r["until_time"])
-                            for r in preferences
-                        )
-                    )
-                    found.append(
-                        Candidate(
-                            identifier,
-                            component["id"],
-                            str(option["day"]),
-                            option["slot"],
-                            str(option["starts_at"])[:5],
-                            str(option["ends_at"])[:5],
-                            room_id,
-                            option.get("cancelled", False),
-                            bool(pinned),
-                            f"{component['id']}:{series_index}",
-                            pattern,
-                            resources,
-                            penalty,
-                            week_index(term["starts_on"], option["day"]) if is_pe else None,
-                        )
-                    )
+                                if unsuitable:
+                                    # Counted for diagnostics without per-date room checks.
+                                    for code in set(common):
+                                        rejected[code] += len(unsuitable)
+                                    rejected.update(unsuitable_codes)
+                                any_option = True
                 by_occurrence[identifier] = found
                 # Rejection counts establish local restrictions, not a global impossibility proof.
                 reasons[identifier] = [
                     {"code": code, "rejected_candidates": count}
                     for code, count in rejected.most_common()
                 ]
-                if not options and identifier in disruptions:
+                if not any_option and identifier in disruptions:
                     reasons[identifier] = [
                         {"code": "emergency_extra_permission_required"}
                     ]
-                if room_stability and not pinned and identifier not in disruptions:
+                member_loose = any(loose[index] for loose in loose_by)
+                if room_stability and not pinned and identifier not in disruptions and not member_loose:
                     series_patterns.append((identifier, {c.pattern for c in found}))
             # Distinguish a proven local room-pattern failure from a search timeout.
             if len(series_patterns) > 1:
@@ -251,7 +424,7 @@ def candidates_for(snapshot):
                         reasons[identifier].insert(0, {"code": "room_pattern_unsatisfiable",
                                                       "series": f"{component['id']}:{series_index}"})
             offset += len(alternatives[0])
-    return by_occurrence, reasons, weights
+    return by_occurrence, reasons, weights, capped
 
 
 def metrics(selected, weights, snapshot):
@@ -276,6 +449,9 @@ def metrics(selected, weights, snapshot):
         elif resource.startswith("teacher:"):
             teacher_gaps += gap
     for (resource, week), counts in weekly_counts.items():
+        # Days without lessons count as zero, so with any free day this is the
+        # busiest day's load: the objective spreads lessons over the week rather
+        # than concentrating them to create free days (a deliberate policy).
         counts += [0] * max(0, len(snapshot["calendar"]["weekdays"]) - len(counts))
         balance += (max(counts) - min(counts)) * weights.get(
             resource.removeprefix("student:"), 1
@@ -289,20 +465,20 @@ def metrics(selected, weights, snapshot):
     compactness = cohort_compactness(cohort_slots)
     inverted = 0
     if snapshot["calendar"].get("lecture_order") == "same_day":
-        for first in selected:
-            for second in selected:
-                a, b = components[first.component_id], components[second.component_id]
-                if (
-                    not first.cancelled
-                    and not second.cancelled
-                    and first.day == second.day
-                    and first.slot < second.slot
-                    and a["lesson_type"] != "lecture"
-                    and b["lesson_type"] == "lecture"
-                    and a["subject_id"] == b["subject_id"]
-                    and audiences_overlap(a, b)
-                ):
-                    inverted += 1
+        # An inversion needs the same date, subject and cohort (audiences_overlap
+        # is false across cohorts), so only compare lessons inside those groups.
+        grouped = defaultdict(lambda: ([], []))
+        for candidate in selected:
+            if candidate.cancelled:
+                continue
+            component = components[candidate.component_id]
+            key = candidate.day, component["subject_id"], component["course_group_id"]
+            grouped[key][component["lesson_type"] == "lecture"].append((candidate, component))
+        for others, lectures in grouped.values():
+            for first, a in others:
+                for second, b in lectures:
+                    if first.slot < second.slot and audiences_overlap(a, b):
+                        inverted += 1
     quality = snapshot["calendar"].get("quality_weights", {})
     preference = sum(c.preference_cost for c in selected)
     soft_cost = (
@@ -339,33 +515,107 @@ def preferred_limits(snapshot):
     return result
 
 
-def compatible(candidate, selected):
-    pe_weekly_count = 0
-    for other in selected:
-        if candidate.occurrence_id == other.occurrence_id:
+class Occupancy:
+    """Incremental index of chosen candidates with the exact rules of compatible().
+
+    A candidate fits when its occurrence is not yet placed, no chosen candidate holds
+    one of its resources at the same date and slot, it agrees with every chosen member
+    of its series (series_agree), and a PE component keeps distinct days and at most
+    two lessons per week.
+    """
+
+    def __init__(self, items=()):
+        self.by_occurrence = {}
+        self.cells = defaultdict(list)
+        self.series = defaultdict(Counter)
+        self.series_members = defaultdict(list)
+        self.loose_members = defaultdict(list)
+        self.pe = defaultdict(list)
+        for item in items:
+            self.add(item)
+
+    def fits(self, candidate):
+        if candidate.occurrence_id in self.by_occurrence:
             return False
-        if (
-            candidate.pe_week is not None
-            and candidate.component_id == other.component_id
-            and candidate.pe_week == other.pe_week
-        ):
-            pe_weekly_count += 1
-            if candidate.day == other.day or pe_weekly_count >= 2:
+        if candidate.pe_week is not None:
+            same_week = self.pe[candidate.component_id, candidate.pe_week]
+            if len(same_week) >= 2 or any(other.day == candidate.day for other in same_week):
                 return False
-        if (
-            candidate.series == other.series
-            and candidate.pattern
-            and other.pattern
-            and candidate.pattern != other.pattern
-        ):
-            return False
-        if (
-            candidate.day == other.day
-            and candidate.slot == other.slot
-            and set(candidate.resources).intersection(other.resources)
-        ):
-            return False
-    return True
+        if candidate.pattern:
+            # Members without loose weekdays are counted per pattern: one check per
+            # distinct pattern instead of one per member.
+            chosen = self.series.get(candidate.series)
+            if chosen and any(count and not follows(candidate, pattern)
+                              for pattern, count in chosen.items()):
+                return False
+            if any(not series_agree(candidate, other)
+                   for other in self.loose_members.get(candidate.series, ())):
+                return False
+        cells = self.cells
+        return not any(cells.get((candidate.day, candidate.slot, resource))
+                       for resource in candidate.resources)
+
+    def fits_without(self, candidate, removed):
+        """fits() as if the candidates in `removed` (id -> candidate) were not chosen."""
+        for item in removed.values():
+            self.remove(item)
+        try:
+            return self.fits(candidate)
+        finally:
+            for item in removed.values():
+                self.add(item)
+
+    def conflicts(self, candidate):
+        """Chosen candidates that are individually incompatible with `candidate`."""
+        found = {}
+        other = self.by_occurrence.get(candidate.occurrence_id)
+        if other is not None:
+            found[id(other)] = other
+        if candidate.pe_week is not None:
+            for other in self.pe[candidate.component_id, candidate.pe_week]:
+                if other.day == candidate.day:
+                    found[id(other)] = other
+        if candidate.pattern:
+            for other in self.series_members.get(candidate.series, ()):
+                if other.pattern and not series_agree(candidate, other):
+                    found[id(other)] = other
+        for resource in candidate.resources:
+            for other in self.cells.get((candidate.day, candidate.slot, resource), ()):
+                found[id(other)] = other
+        return found
+
+    def add(self, candidate):
+        self.by_occurrence[candidate.occurrence_id] = candidate
+        for resource in candidate.resources:
+            self.cells[candidate.day, candidate.slot, resource].append(candidate)
+        if candidate.pattern:
+            if candidate.loose:
+                self.loose_members[candidate.series].append(candidate)
+            else:
+                self.series[candidate.series][candidate.pattern] += 1
+            self.series_members[candidate.series].append(candidate)
+        if candidate.pe_week is not None:
+            self.pe[candidate.component_id, candidate.pe_week].append(candidate)
+
+    def remove(self, candidate):
+        del self.by_occurrence[candidate.occurrence_id]
+        for resource in candidate.resources:
+            self.cells[candidate.day, candidate.slot, resource].remove(candidate)
+        if candidate.pattern:
+            if candidate.loose:
+                self.loose_members[candidate.series].remove(candidate)
+            else:
+                self.series[candidate.series][candidate.pattern] -= 1
+            self.series_members[candidate.series].remove(candidate)
+        if candidate.pe_week is not None:
+            self.pe[candidate.component_id, candidate.pe_week].remove(candidate)
+
+
+def compatible(candidate, selected):
+    """Whether `candidate` can join `selected` (a list or an Occupancy)."""
+    if not isinstance(selected, Occupancy):
+        selected = Occupancy(selected)
+    return selected.fits(candidate)
 
 
 def hands_on_keys(snapshot):
@@ -413,25 +663,28 @@ def greedy_search(pools, snapshot, weights, seed, deadline, iterations=200, prog
         spread = sum(counts[key, candidate.day] for key in keys.get(candidate.component_id, ()))
         return spread, delta, candidate.preference_cost, candidate.slot, candidate.day, candidate.room_id
 
+    state = Occupancy(selected)
     for identifier in order:
-        if any(c.occurrence_id == identifier for c in selected):
+        if identifier in state.by_occurrence:
             continue
         options = sorted(pools[identifier], key=choice_cost)
-        candidate = next((c for c in options if compatible(c, selected)), None)
+        candidate = next((c for c in options if state.fits(c)), None)
         if candidate:
             selected.append(candidate)
+            state.add(candidate)
             record_choice(candidate)
 
     def score(items):
         m = metrics(items, weights, snapshot)
         return (-len(items), hands_on_cost(items, keys), m["student_gaps"], m["daily_imbalance"], m["soft_cost"])
 
-    best_score = score(selected)
+    best_score = score(selected) if iterations else None
     if progress:
         progress("improving", placed=len(selected), total=len(pools))
     if not order:
         return selected, "HEURISTIC", []
     # Bounded displacement/reinsertion; pinned placements are never displaced.
+    # Each trial edits the shared index and is undone unless it improves the score.
     for _ in range(iterations):
         if time.monotonic() >= deadline:
             break
@@ -439,26 +692,38 @@ def greedy_search(pools, snapshot, weights, seed, deadline, iterations=200, prog
         if not pools[identifier] or pools[identifier][0].pinned:
             continue
         option = randomizer.choice(pools[identifier])
-        trial = [c for c in selected if c.occurrence_id != identifier]
-        conflicts = [c for c in trial if not compatible(option, [c])]
-        if any(c.pinned for c in conflicts):
+        current = state.by_occurrence.get(identifier)
+        removed = [current] if current is not None else []
+        for item in removed:
+            state.remove(item)
+        conflicts = state.conflicts(option)
+        if any(c.pinned for c in conflicts.values()) or not state.fits_without(option, conflicts):
+            for item in removed:
+                state.add(item)
             continue
-        trial = [c for c in trial if c not in conflicts]
-        if not compatible(option, trial):
-            continue
-        trial.append(option)
+        for item in conflicts.values():
+            state.remove(item)
+        removed += conflicts.values()
+        added = [option]
+        state.add(option)
         for missing in order:
-            if not any(c.occurrence_id == missing for c in trial):
-                replacement = next(
-                    (c for c in pools[missing] if compatible(c, trial)), None
-                )
+            if missing not in state.by_occurrence:
+                replacement = next((c for c in pools[missing] if state.fits(c)), None)
                 if replacement:
-                    trial.append(replacement)
+                    state.add(replacement)
+                    added.append(replacement)
+        gone = {id(item) for item in removed}
+        trial = [c for c in selected if id(c) not in gone] + added
         value = score(trial)
         if value < best_score:
             selected, best_score = trial, value
             if progress:
                 progress("improving", placed=len(selected), total=len(pools))
+        else:
+            for item in added:
+                state.remove(item)
+            for item in removed:
+                state.add(item)
     return selected, "HEURISTIC", []
 
 
@@ -478,10 +743,115 @@ def gap_terms(model, slots):
         yield gap
 
 
-def constraint_search(pools, snapshot, weights, seed, deadline, progress=None):
-    incumbent, _, _ = greedy_search(
-        pools, snapshot, weights, seed, deadline, iterations=0, progress=progress
-    )
+def release_memory():
+    """Return freed native solver memory to the OS between phases (glibc keeps it).
+
+    Solvers are freed by reference counting; a full gc.collect() would only rescan
+    millions of candidates (about a second each time on a large campus)."""
+    try:
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except (OSError, AttributeError):  # not glibc (Windows, macOS, musl)
+        pass
+
+
+def solution_score(selected, weights, snapshot, keys):
+    """The CP phase priorities as one lexicographic key: coverage, cohort windows,
+    balance plus same-day hands-on spread, then the weighted soft cost."""
+    m = metrics(selected, weights, snapshot)
+    return (-len(selected), m["student_gaps"],
+            m["daily_imbalance"] + hands_on_cost(selected, keys), m["soft_cost"])
+
+
+def neighbourhood_search(pools, snapshot, weights, seed, deadline, incumbent, limit, progress=None):
+    """Large neighbourhood search for campuses too big for one CP-SAT model.
+
+    Repeatedly frees the lessons of a few cohorts, keeps every other lesson fixed as
+    occupied resources, and re-optimises the freed part with the same CP-SAT phases.
+    Memory follows the neighbourhood size, not the campus. A neighbourhood result is
+    kept only if the whole-campus score does not get worse, so hard constraints and
+    the phase priorities hold exactly as in the single-model search.
+    """
+    keys = hands_on_keys(snapshot)
+    component_group = {c["id"]: c["course_group_id"] for c in snapshot["workloads"]}
+    occurrence_group = {o["id"]: component_group[o["component_id"]] for o in snapshot["occurrences"]}
+    by_group = defaultdict(list)
+    for identifier in pools:
+        by_group[occurrence_group[identifier]].append(identifier)
+    size = {group: sum(len(pools[i]) for i in ids) for group, ids in by_group.items()}
+    if not by_group:
+        return list(incumbent), "HEURISTIC_FALLBACK", []
+    randomizer = random.Random(seed)
+    selected, best = list(incumbent), solution_score(incumbent, weights, snapshot, keys)
+    phases, improved_any, solved_any = [], False, False
+    queue = []
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining < 2:
+            break
+        if not queue:
+            # Each round visits every cohort; the most windowed cohorts go first.
+            windows = defaultdict(set)
+            for candidate in selected:
+                if not candidate.cancelled:
+                    windows[component_group[candidate.component_id], candidate.day].add(candidate.slot)
+            badness = Counter()
+            for (group, _), slots in windows.items():
+                badness[group] += window_count(slots)
+            queue = sorted(by_group, key=lambda g: (-badness[g], randomizer.random()))
+        chosen, total = [], 0
+        target = min(limit, NEIGHBOURHOOD_CANDIDATES)
+        while queue and (not chosen or total + size[queue[0]] <= target):
+            group = queue.pop(0)
+            chosen.append(group)
+            total += size[group]
+        freed = {i for group in chosen for i in by_group[group]}
+        fixed = [c for c in selected if c.occurrence_id not in freed]
+        state = Occupancy(fixed)
+        sub_pools = {i: [c for c in pools[i] if state.fits(c)] for i in by_group_order(by_group, chosen)}
+        sub_incumbent = [c for c in selected if c.occurrence_id in freed]
+        chosen_set = set(chosen)
+        sub_snapshot = {
+            **snapshot,
+            "workloads": [w for w in snapshot["workloads"] if w["course_group_id"] in chosen_set],
+            "cp_candidate_limit": None,
+        }
+        rounds_left = max(1, len(queue) // max(1, len(chosen)) + 1)
+        budget = min(remaining, max(NEIGHBOURHOOD_MIN_SECONDS, remaining / rounds_left))
+        if progress:
+            progress("neighbourhood", placed=len(selected), total=len(pools), cohorts=len(chosen))
+        sub_selected, sub_status, _ = constraint_search(
+            sub_pools, sub_snapshot, weights, seed, time.monotonic() + budget,
+            incumbent=sub_incumbent,
+        )
+        release_memory()
+        solved_any = solved_any or sub_status not in {"HEURISTIC_FALLBACK", "MODEL_INVALID"}
+        trial = fixed + sub_selected
+        value = solution_score(trial, weights, snapshot, keys)
+        improved = value < best
+        if value <= best:
+            selected, best = trial, value
+            improved_any = improved_any or improved
+        phases.append({"objective": "neighbourhood", "cohort_ids": chosen, "status": sub_status,
+                       "candidates": total, "improved": improved})
+    return selected, ("FEASIBLE" if solved_any else "HEURISTIC_FALLBACK"), phases
+
+
+def by_group_order(by_group, chosen):
+    return [identifier for group in chosen for identifier in by_group[group]]
+
+
+def constraint_search(pools, snapshot, weights, seed, deadline, progress=None, incumbent=None):
+    if incumbent is None:
+        incumbent, _, _ = greedy_search(
+            pools, snapshot, weights, seed, deadline, iterations=0, progress=progress
+        )
+    limit = snapshot.get("cp_candidate_limit", CP_CANDIDATE_LIMIT)
+    if limit and sum(map(len, pools.values())) > limit and time.monotonic() < deadline:
+        return neighbourhood_search(pools, snapshot, weights, seed, deadline, incumbent,
+                                    limit, progress)
+    if time.monotonic() >= deadline:
+        # No time is left to build or solve a model: keep the constructive result.
+        return incumbent, "HEURISTIC_FALLBACK", []
     if progress:
         progress("building_model", placed=len(incumbent), total=len(pools))
     incumbent_set = set(incumbent)
@@ -494,9 +864,14 @@ def constraint_search(pools, snapshot, weights, seed, deadline, progress=None):
     # a recurring pattern then selects exactly one candidate on each regular date.
     # Reuse that Boolean across weeks; partial cases retain dated decision variables.
     common = {}
+    # Members with loose weekdays may leave the series pattern, so they keep dated
+    # variables; the shared pattern Boolean applies to the other members.
+    loose_member = {identifier for identifier, pool in pools.items()
+                    if any(c.loose for c in pool)}
+    deviations = []
     if len(incumbent) == len(pools) and snapshot.get("room_stability", True):
-        for pool in pools.values():
-            if pool and pool[0].pattern is not None:
+        for identifier, pool in pools.items():
+            if pool and pool[0].pattern is not None and identifier not in loose_member:
                 key = pool[0].series
                 choices = {c.pattern for c in pool}
                 common[key] = choices if key not in common else common[key] & choices
@@ -504,7 +879,9 @@ def constraint_search(pools, snapshot, weights, seed, deadline, progress=None):
         choices = []
         for candidate in pool:
             key = (candidate.series, candidate.pattern)
-            recurring = candidate.series in common and candidate.pattern is not None
+            loose = identifier in loose_member and candidate.pattern is not None
+            recurring = (candidate.series in common and candidate.pattern is not None
+                         and not loose)
             if recurring and candidate.pattern not in common[candidate.series]:
                 continue
             if recurring and key in patterns:
@@ -523,13 +900,18 @@ def constraint_search(pools, snapshot, weights, seed, deadline, progress=None):
                 pe_weeks[candidate.component_id, candidate.pe_week].append(variable)
             for resource in candidate.resources:
                 occupancy[resource, candidate.day, candidate.slot].append(variable)
-            if candidate.pattern is not None and not recurring:
+            if loose:
+                if candidate.series not in common and key not in patterns:
+                    patterns[key] = model.new_bool_var(f"p{len(patterns)}")
+                deviations.append((candidate, variable))
+            elif candidate.pattern is not None and not recurring:
                 if key not in patterns:
                     patterns[key] = model.new_bool_var(f"p{len(patterns)}")
                 model.add(variable <= patterns[key])
         if pool and pool[0].pinned:
             model.add(sum(choices) == 1)
-        elif pool and (pool[0].pattern is None or pool[0].series not in common):
+        elif pool and (pool[0].pattern is None or pool[0].series not in common
+                       or identifier in loose_member):
             model.add(sum(choices) <= 1)
     for variables in pe_days.values():
         model.add_at_most_one(variables)
@@ -540,6 +922,18 @@ def constraint_search(pools, snapshot, weights, seed, deadline, progress=None):
         series[key].append(variable)
     for variables in series.values():
         model.add_at_most_one(variables)
+    # A loose member follows the chosen series pattern, or any slot of its own week
+    # when that pattern's weekday is missing there (see follows()).
+    by_series = defaultdict(list)
+    for (key, pattern) in patterns:
+        by_series[key].append(pattern)
+    for candidate, variable in deviations:
+        allowed = [patterns[candidate.series, pattern] for pattern in by_series[candidate.series]
+                   if follows(candidate, pattern)]
+        if allowed:
+            model.add(variable <= sum(allowed))
+        else:
+            model.add(variable == 0)
     occupied = {}
     for key, variables in occupancy.items():
         model.add_at_most_one(variables)
@@ -585,9 +979,9 @@ def constraint_search(pools, snapshot, weights, seed, deadline, progress=None):
                 as_date(day).weekday()
             ] = count
     balances = []
+    limit = max((c.slot for c, _ in options), default=1)
     for (resource, week), days in daily_counts.items():
         counts = [days.get(day, 0) for day in snapshot["calendar"]["weekdays"]]
-        limit = max((c.slot for c, _ in options), default=1)
         high, low = (
             model.new_int_var(0, limit, "high"),
             model.new_int_var(0, limit, "low"),
@@ -627,20 +1021,15 @@ def constraint_search(pools, snapshot, weights, seed, deadline, progress=None):
             flag = model.new_bool_var("component_slot")
             model.add_max_equality(flag, variables)
             flags[key] = flag
-        by_date = defaultdict(list)
+        by_date = defaultdict(lambda: ([], []))
         for (component_id, day, slot), flag in flags.items():
-            by_date[day].append((components[component_id], slot, flag))
-        for entries in by_date.values():
-            for a, first_slot, first_flag in entries:
-                if a["lesson_type"] == "lecture":
-                    continue
-                for b, second_slot, second_flag in entries:
-                    if (
-                        b["lesson_type"] != "lecture"
-                        or first_slot >= second_slot
-                        or a["subject_id"] != b["subject_id"]
-                        or not audiences_overlap(a, b)
-                    ):
+            component = components[component_id]
+            key = day, component["subject_id"], component["course_group_id"]
+            by_date[key][component["lesson_type"] == "lecture"].append((component, slot, flag))
+        for others, lectures in by_date.values():
+            for a, first_slot, first_flag in others:
+                for b, second_slot, second_flag in lectures:
+                    if first_slot >= second_slot or not audiences_overlap(a, b):
                         continue
                     inversion = model.new_bool_var("lecture_order")
                     model.add(inversion >= first_flag + second_flag - 1)
@@ -683,6 +1072,8 @@ def constraint_search(pools, snapshot, weights, seed, deadline, progress=None):
             for index, value in enumerate(warm.response_proto.solution):
                 model.add_hint(model.get_int_var_from_proto_index(index), value)
             status_name = "FEASIBLE"
+        del warm  # release the native solver (and its model copy) before the next phase
+        release_memory()
     if len(incumbent) == len(pools):
         # The one-choice upper bound proves full coverage without spending a solve on it.
         model.add(count == len(pools))
@@ -781,6 +1172,8 @@ def constraint_search(pools, snapshot, weights, seed, deadline, progress=None):
                     selected = result
             break
         model.add(expression == value)
+        del solver, callback  # one native solver at a time keeps peak memory flat
+        release_memory()
         model.clear_hints()
         selected_set = set(selected)
         hinted = set()
@@ -815,7 +1208,20 @@ def generate(snapshot: dict, algorithm="cp_sat", seed=1, seconds=60, progress=No
     started = time.perf_counter()
     if progress:
         progress("preparing", total=len(snapshot["occurrences"]))
-    pools, reasons, weights = candidates_for(snapshot)
+    room_limit = snapshot.get("room_candidate_limit", ROOM_CANDIDATE_LIMIT)
+    pools, reasons, weights, capped = candidates_for(snapshot, room_limit)
+    # Candidates live until the end of the run and contain no reference cycles:
+    # keep the cyclic collector from rescanning millions of them during the search.
+    gc.freeze()
+    try:
+        return _search(snapshot, algorithm, seed, seconds, progress, started,
+                       pools, reasons, weights, capped, room_limit)
+    finally:
+        gc.unfreeze()
+
+
+def _search(snapshot, algorithm, seed, seconds, progress, started,
+            pools, reasons, weights, capped, room_limit):
     preparation_seconds = time.perf_counter() - started
     if progress:
         progress("candidates_ready", total=len(pools), candidate_count=sum(map(len, pools.values())),
@@ -835,7 +1241,13 @@ def generate(snapshot: dict, algorithm="cp_sat", seed=1, seconds=60, progress=No
             "elapsed_seconds": time.perf_counter() - started,
         }
     pins = [pool[0] for pool in pools.values() if pool and pool[0].pinned]
-    if any(not compatible(pin, pins[:i]) for i, pin in enumerate(pins)):
+    pinned_state, pins_compatible = Occupancy(), True
+    for pin in pins:
+        if not pinned_state.fits(pin):
+            pins_compatible = False
+            break
+        pinned_state.add(pin)
+    if not pins_compatible:
         return {
             "status": "INVALID_PINS",
             "assignments": [],
@@ -843,10 +1255,33 @@ def generate(snapshot: dict, algorithm="cp_sat", seed=1, seconds=60, progress=No
             "report": validate(snapshot, []),
             "elapsed_seconds": time.perf_counter() - started,
         }
-    search = constraint_search if algorithm == "cp_sat" else greedy_search
-    selected, status, phases = search(
-        pools, snapshot, weights, seed, time.monotonic() + seconds, progress=progress
-    )
+    deadline = time.monotonic() + seconds
+    widened, incumbent = set(), None
+    if capped:
+        # The room cap is a search-space reduction, not a restriction: give every
+        # capped workload that the construction cannot fully place all its rooms.
+        trial, _, _ = greedy_search(pools, snapshot, weights, seed, deadline, iterations=0)
+        placed = {c.occurrence_id for c in trial}
+        component_of = {o["id"]: o["component_id"] for o in snapshot["occurrences"]}
+        widened = {component_of[i] for i in pools if i not in placed} & capped
+        if widened:
+            extra_pools, extra_reasons, _, _ = candidates_for(
+                snapshot, room_limit, components=widened, unlimited=widened)
+            pools.update(extra_pools)
+            reasons.update(extra_reasons)
+            if progress:
+                progress("candidates_widened", total=len(pools),
+                         candidate_count=sum(map(len, pools.values())))
+        else:
+            incumbent = trial
+    if algorithm == "cp_sat":
+        selected, status, phases = constraint_search(
+            pools, snapshot, weights, seed, deadline, progress=progress, incumbent=incumbent
+        )
+    else:
+        selected, status, phases = greedy_search(
+            pools, snapshot, weights, seed, deadline, progress=progress
+        )
     assignments = [c.assignment() for c in selected]
     if progress:
         progress("validating", placed=len(assignments), total=len(pools), solver_status=status)
@@ -866,4 +1301,9 @@ def generate(snapshot: dict, algorithm="cp_sat", seed=1, seconds=60, progress=No
         "preparation_seconds": preparation_seconds,
         "algorithm": algorithm,
         "seed": seed,
+        "room_candidates": {
+            "limit": room_limit,
+            "capped_workloads": len(capped),
+            "widened_workloads": len(widened),
+        },
     }

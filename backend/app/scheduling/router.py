@@ -11,7 +11,7 @@ from app.calendar.rules import lesson_slot, parity
 from app.db import models as m
 from app.db.session import get_db, lock_revision
 from app.db.utc import utc_now
-from app.jobs.generation import cancel_run, enqueue_generation, execute_run  # noqa: F401
+from app.jobs.generation import cancel_run, enqueue_generation
 from app.jobs.models import JobAttempt
 from app.observability.audit import record_audit
 from app.observability.runs import run_view
@@ -180,16 +180,22 @@ def create_draft(body: DraftInput, db: Session = Depends(get_db), actor: m.Accou
     db.flush()
     snapshot = build_snapshot(db, version, materialize=True)
     sources = {}
-    for assignment, component in current_assignments(db):
+    published = current_assignments(
+        db, m.Workload.term_id == body.term_id, m.Workload.course_group_id.in_(groups)
+    )
+    # One query for all emergency records instead of one per copied lesson.
+    source_versions = {assignment.version_id for assignment, _ in published}
+    disruptions = {
+        (row.version_id, row.occurrence_id): row
+        for row in db.scalars(
+            select(m.Disruption).where(m.Disruption.version_id.in_(source_versions))
+        )
+    } if source_versions else {}
+    for assignment, component in published:
         if component.term_id == body.term_id and component.course_group_id in groups:
             sources.setdefault(assignment.version_id, set()).add(assignment.occurrence_id)
             db.add(assignment_model(version.id, record(assignment)))
-            disruption = db.scalar(
-                select(m.Disruption).where(
-                    m.Disruption.version_id == assignment.version_id,
-                    m.Disruption.occurrence_id == assignment.occurrence_id,
-                )
-            )
+            disruption = disruptions.get((assignment.version_id, assignment.occurrence_id))
             if disruption:
                 db.add(
                     m.Disruption(

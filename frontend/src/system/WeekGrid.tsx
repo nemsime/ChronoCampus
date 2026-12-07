@@ -9,9 +9,9 @@ const lessonIcons: Record<string, typeof BookOpen> = { lab: FlaskConical, practi
 export interface GridConfiguration {
   weekdays: number[];
   ordinary_slots?: number;
-  slots: { slot: number; starts_at: string; ends_at: string }[];
+  academic_hours_per_lesson?: number | null;
+  slots: { slot: number; starts_at: string; ends_at: string; label?: string }[];
 }
-export type GridConfig = GridConfiguration;
 export type ScheduleView = "grid" | "list" | "overview" | "semester";
 export interface WeekGridProps {
   weekStart: string;

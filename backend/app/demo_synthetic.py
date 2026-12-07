@@ -29,6 +29,46 @@ def load_fixture():
     return payload
 
 
+COPY_STRIDE = 100_000
+
+
+def scale_fixture(fixture, copies, *, students=False):
+    """The fixture plus `copies - 1` independent copies of its campus.
+
+    Each copy gets its own faculties, majors, cohorts, subgroups, lab groups, rooms,
+    lecturers and workloads (suffix -C2, -C3, ...); terms, pairs, subjects and
+    equipment are shared. Copies carry no reference timetable, so they are planned
+    by generation. Student accounts are copied only with `students=True`: they do
+    not affect planning, and hashing thousands of passwords takes minutes.
+    """
+    if copies < 1:
+        raise ValueError("copies must be at least 1")
+    result = {**fixture}
+    for key in ("groups", "subgroups", "lab_groups", "rooms", "series", "users"):
+        result[key] = list(fixture[key])
+    references = ("course_group_id", "small_group_id", "lab_group_id", "teacher_id",
+                  "room_id")
+    for copy in range(1, copies):
+        offset = copy * COPY_STRIDE
+
+        def shifted(row, offset=offset, copy=copy):
+            values = {key: row[key] + offset for key in ("id", *references)
+                      if row.get(key) is not None}
+            return {**row, **values, "copy": copy}
+
+        suffix = f"-C{copy + 1}"
+        result["groups"] += [{**shifted(row), "group_code": row["group_code"] + suffix}
+                             for row in fixture["groups"]]
+        result["subgroups"] += [shifted(row) for row in fixture["subgroups"]]
+        result["lab_groups"] += [shifted(row) for row in fixture["lab_groups"]]
+        result["rooms"] += [{**shifted(row), "room_number": row["room_number"] + suffix}
+                            for row in fixture["rooms"]]
+        result["series"] += [shifted(row) for row in fixture["series"]]
+        result["users"] += [shifted(row) for row in fixture["users"]
+                            if row["role"] == "lecturer" or (students and row["role"] == "student")]
+    return result
+
+
 def _seed_terms(db, fixture):
     calendar_spec = fixture["term"]
     academic_year = calendar_spec["academic_year_start"]
@@ -93,17 +133,26 @@ def _ensure_capacity(db, model, lookup, *, capacity, **values):
 def populate_synthetic_demo(db, fixture, credentials, *, publish_reference=False):
     """Install catalogs and workloads. The caller owns the database transaction."""
     lock_revision(db)
-    faculties = [
-        ensure(db, m.Faculty, {"code": f"SYN-{index + 1}"}, name=name)
-        for index, name in enumerate(FACULTIES)
-    ]
+    faculty_rows = {}
+
+    def faculty(index, copy):
+        # Copies form their own faculties, so a dean or a per-faculty draft sees one copy.
+        if (index, copy) not in faculty_rows:
+            code, name = f"SYN-{index + 1}", FACULTIES[index]
+            if copy:
+                code, name = f"{code}-C{copy + 1}", f"{name} (copy {copy + 1})"
+            faculty_rows[index, copy] = ensure(db, m.Faculty, {"code": code}, name=name)
+        return faculty_rows[index, copy]
+
+    faculties = [faculty(index, 0) for index in range(len(FACULTIES))]
     groups = {}
     for row in fixture["groups"]:
         code, faculty_index = PROGRAMS[row["program"]]
+        copy = row.get("copy", 0)
         form = row["study_form"]
         major = ensure(
-            db, m.Major, {"major_code": code, "study_form": form},
-            name=row["program"], faculty_id=faculties[faculty_index].id,
+            db, m.Major, {"major_code": code + 1000 * copy, "study_form": form},
+            name=row["program"], faculty_id=faculty(faculty_index, copy).id,
             duration_yrs=5 if form == "remote" else 4,
         )
         groups[row["id"]] = _ensure_capacity(
@@ -127,10 +176,17 @@ def populate_synthetic_demo(db, fixture, credentials, *, publish_reference=False
         row["id"]: ensure(db, m.Equipment, {"name": row["name"]}).id
         for row in fixture["equipment"]
     }
-    building = ensure(db, m.Building, {"building_number": 99}, name="Synthetic campus")
+    buildings, positions = {}, defaultdict(int)
     rooms = {}
-    for index, row in enumerate(fixture["rooms"], start=1):
-        floor, room_on_floor = divmod(index - 1, 10)
+    for row in fixture["rooms"]:
+        copy = row.get("copy", 0)
+        if copy not in buildings:
+            buildings[copy] = ensure(
+                db, m.Building, {"building_number": 99 if not copy else 9900 + copy},
+                name="Synthetic campus" + (f" (copy {copy + 1})" if copy else ""))
+        building = buildings[copy]
+        floor, room_on_floor = divmod(positions[copy], 10)
+        positions[copy] += 1
         room = _ensure_capacity(
             db, m.Room, {"room_number": row["room_number"]},
             building_id=building.id, floor_number=floor + 1, room_on_floor=room_on_floor + 1,
@@ -221,11 +277,11 @@ def populate_synthetic_demo(db, fixture, credentials, *, publish_reference=False
     }
 
 
-def seed_synthetic_demo(credentials_path: Path, *, inputs_only=False):
+def seed_synthetic_demo(credentials_path: Path, *, inputs_only=False, copies=1, students=False):
     engine = get_engine()
     if engine.dialect.name != "mssql":
         raise RuntimeError("Synthetic demo seed requires the ChronoCampus_Development database")
-    fixture = load_fixture()
+    fixture = scale_fixture(load_fixture(), copies, students=students)
     staged_path = None
     committed = False
     try:

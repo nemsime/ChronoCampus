@@ -115,14 +115,6 @@ def overlaps(start_a, end_a, start_b, end_b) -> bool:
     return minutes(start_a) < minutes(end_b) and minutes(start_b) < minutes(end_a)
 
 
-def rule_applies_to_resource(rule: dict, teacher_id, room_id) -> bool:
-    return (
-        teacher_id is not None and rule["teacher_id"] == teacher_id
-    ) or (
-        room_id is not None and rule["room_id"] == room_id
-    )
-
-
 def resource_rule_matches(rule: dict, snapshot: dict, day, start, end) -> bool:
     day = as_date(day)
     return (
