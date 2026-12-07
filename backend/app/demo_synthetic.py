@@ -9,6 +9,7 @@ from tempfile import NamedTemporaryFile
 from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
+from app.calendar.rules import required_pairs
 from app.db import models as m
 from app.db.session import get_engine, lock_revision
 from app.demo import _seed_account, ensure
@@ -30,6 +31,7 @@ def load_fixture():
 
 
 COPY_STRIDE = 100_000
+LEGACY_AUTUMN_START = date(2026, 9, 7)
 
 
 def scale_fixture(fixture, copies, *, students=False):
@@ -86,7 +88,7 @@ def _seed_terms(db, fixture):
         for pair, next_pair in zip(pairs, pairs[1:], strict=False)
     }
     default_break = breaks["1"]
-    terms, replaced_holidays = {}, {}
+    terms, replaced_holidays, previous_starts = {}, {}, {}
     holidays = calendar_spec["holidays"]
     if isinstance(holidays, list):
         holidays = dict.fromkeys(holidays, "Synthetic calendar closure")
@@ -117,10 +119,22 @@ def _seed_terms(db, fixture):
             holiday_policy=calendar_spec["holiday_policy"],
             confirmed=True,
         )
-        ensure(db, m.TeachingPeriod, {
-            "term_id": term.id, "course_group_id": None,
-            "starts_on": starts_on, "ends_on": ends_on,
-        })
+        if starts_on == date(2026, 9, 1) and term.starts_on != starts_on:
+            if term.starts_on != LEGACY_AUTUMN_START or term.ends_on != ends_on or calendar.teaching_weeks != 16:
+                raise RuntimeError(f"Cannot extend the {form} demo calendar because its teaching dates have changed")
+            period = db.scalar(select(m.TeachingPeriod).filter_by(
+                term_id=term.id, course_group_id=None, starts_on=term.starts_on, ends_on=ends_on,
+            ))
+            if period is None:
+                raise RuntimeError(f"Cannot extend the {form} demo calendar because its teaching dates have changed")
+            previous_starts[term.id] = term.starts_on
+            term.starts_on = period.starts_on = starts_on
+            calendar.teaching_weeks = calendar_spec["teaching_weeks"]
+        else:
+            ensure(db, m.TeachingPeriod, {
+                "term_id": term.id, "course_group_id": None,
+                "starts_on": starts_on, "ends_on": ends_on,
+            })
         if academic_year == 2026 and placeholder_day.isoformat() not in holidays:
             placeholder = db.scalar(select(m.Holiday).filter_by(
                 term_id=term.id, day=placeholder_day, name="Synthetic calendar closure",
@@ -131,7 +145,24 @@ def _seed_terms(db, fixture):
         for day, name in holidays.items():
             ensure(db, m.Holiday, {"term_id": term.id, "day": date.fromisoformat(day)}, name=name)
         terms[form] = term.id
-    return terms, replaced_holidays
+    return terms, replaced_holidays, previous_starts
+
+
+def _extend_demo_workload(db, workload, hours, added_hours, units):
+    old_hours = hours - added_hours
+    if workload.semester_hours != old_hours:
+        raise RuntimeError(f"Cannot extend demo coursework for component {workload.id} because its workload has changed")
+    old_count = required_pairs(old_hours, units)
+    new_count = required_pairs(hours, units)
+    ordinals = list(db.scalars(select(m.Occurrence.ordinal).where(
+        m.Occurrence.component_id == workload.id,
+    ).order_by(m.Occurrence.ordinal)))
+    if ordinals:
+        if ordinals != list(range(old_count)):
+            raise RuntimeError(f"Cannot extend demo coursework for component {workload.id} because its lessons have changed")
+        db.add_all(m.Occurrence(component_id=workload.id, ordinal=ordinal)
+                   for ordinal in range(old_count, new_count))
+    workload.semester_hours = hours
 
 
 def _ensure_capacity(db, model, lookup, *, capacity, **values):
@@ -238,9 +269,15 @@ def populate_synthetic_demo(db, fixture, credentials, *, publish_reference=False
         elif role == "admin" and admin_id is None:
             admin_id = account.id
 
-    terms, replaced_holidays = _seed_terms(db, fixture)
+    terms, replaced_holidays, previous_starts = _seed_terms(db, fixture)
     term_by_group = {row["id"]: terms[row["study_form"]] for row in fixture["groups"]}
     hours = defaultdict(int)
+    added_hours_by_series, added_hours = defaultdict(int), defaultdict(int)
+    units = fixture["term"]["academic_hours_per_pair"]
+    if previous_starts:
+        for lesson in fixture["lessons"]:
+            if lesson["day"] < LEGACY_AUTUMN_START.isoformat():
+                added_hours_by_series[lesson["series_id"]] += units
     series_keys = {}
     for row in fixture["series"]:
         # Recurrences are workload inputs. The planner chooses dates, slots and rooms.
@@ -253,30 +290,37 @@ def populate_synthetic_demo(db, fixture, credentials, *, publish_reference=False
             tuple(sorted(equipment[identifier] for identifier in row["equipment_ids"])),
         )
         hours[key] += row["semester_hours"]
+        if key[0] in previous_starts:
+            added_hours[key] += added_hours_by_series[row["id"] % COPY_STRIDE]
         series_keys[row["id"]] = key
     workload_ids = {}
     for key, count in hours.items():
         term, group, subject, teacher, kind, practical, lab, needs = key
-        workload_ids[key] = ensure(
+        added = added_hours[key]
+        workload = ensure(
             db, m.Workload,
             {
                 "term_id": term, "course_group_id": group, "subject_id": subject,
                 "teacher_id": teacher, "lesson_type": kind,
                 "small_group_id": practical, "lab_group_id": lab,
             },
-            semester_hours=count,
+            semester_hours=count - added,
             equipment_ids=list(needs),
-        ).id
+        )
+        if added:
+            _extend_demo_workload(db, workload, count, added, units)
+        workload_ids[key] = workload.id
 
     published = {}
-    if publish_reference or replaced_holidays:
+    if publish_reference or replaced_holidays or previous_starts:
         from app.scheduling.demo_reference import publish_demo_reference
 
         references = publish_demo_reference(
             db, fixture, terms=terms, groups=groups,
             workloads={series_id: workload_ids[key] for series_id, key in series_keys.items()},
             rooms=rooms, actor_id=admin_id,
-            replaced_holidays=replaced_holidays, create_missing=publish_reference,
+            replaced_holidays=replaced_holidays, previous_starts=previous_starts,
+            create_missing=publish_reference,
         )
         if publish_reference:
             published = references

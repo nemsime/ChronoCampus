@@ -97,6 +97,22 @@ def test_dynamic_clock_and_partial_week_parity():
 
 
 @pytest.mark.parametrize("algorithm", ["cp_sat", "greedy_local"])
+def test_generator_spreads_labs_across_two_days_in_a_partial_week(algorithm):
+    snapshot = sample_snapshot()
+    dates = {"starts_on": "2026-09-01", "ends_on": "2026-09-02"}
+    snapshot["term"].update(dates)
+    snapshot["periods"][0].update(dates)
+    snapshot["calendar"]["teaching_weeks"] = 1
+    snapshot["workloads"] = [snapshot["workloads"][1]]
+    snapshot["occurrences"] = snapshot["occurrences"][2:]
+
+    result = generate(snapshot, algorithm=algorithm, seconds=3)
+
+    assert result["report"]["complete"]
+    assert {row["day"] for row in result["assignments"]} == set(dates.values())
+
+
+@pytest.mark.parametrize("algorithm", ["cp_sat", "greedy_local"])
 def test_complete_valid_generation_and_reproducibility(algorithm):
     snapshot = sample_snapshot()
     result = generate(snapshot, algorithm, seconds=3)

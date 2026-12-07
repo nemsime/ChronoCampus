@@ -14,7 +14,7 @@ from app.scheduling.validation import validate
 
 def publish_demo_reference(
     db, fixture, *, terms, groups, workloads, rooms, actor_id,
-    replaced_holidays=None, create_missing=True,
+    replaced_holidays=None, previous_starts=None, create_missing=True,
 ):
     """Publish the same placements on each demo database in the caller's transaction."""
     series = {row["id"]: row for row in fixture["series"]}
@@ -25,6 +25,7 @@ def publish_demo_reference(
 
     term = fixture["term"]
     replaced_holidays = replaced_holidays or {}
+    previous_starts = previous_starts or {}
     timestamp = datetime.combine(date.fromisoformat(term["starts_on"]), time.min, tzinfo=UTC)
     reference_ids = {}
     for form in ("present", "remote"):
@@ -32,7 +33,10 @@ def publish_demo_reference(
             continue
         term_id = terms[form]
         replaced_holiday = replaced_holidays.get(term_id)
-        if not create_missing and replaced_holiday is None:
+        previous_start = previous_starts.get(term_id)
+        cutoff = previous_start.isoformat() if previous_start else None
+        calendar_changed = replaced_holiday is not None or previous_start is not None
+        if not create_missing and not calendar_changed:
             continue
         cohort_ids = [
             groups[row["id"]]
@@ -40,7 +44,7 @@ def publish_demo_reference(
             if row["study_form"] == form and not row.get("copy")
         ]
         name = f"Synthetic autumn {term['academic_year_start']} reference · {form}"
-        if replaced_holiday is not None and db.scalar(select(m.ScheduleVersion.id).where(
+        if calendar_changed and db.scalar(select(m.ScheduleVersion.id).where(
             m.ScheduleVersion.term_id == term_id, m.ScheduleVersion.name != name,
         ).limit(1)) is not None:
             raise RuntimeError(f"Cannot correct the {form} demo calendar while the term has custom schedules")
@@ -57,7 +61,7 @@ def publish_demo_reference(
                     or any(pointer.version_id != references[0].id for pointer in pointers)):
                 raise RuntimeError(f"Cannot reuse the {form} demo reference because its publication differs")
             version = references[0]
-            if replaced_holiday is None:
+            if not calendar_changed:
                 reference_ids[form] = version.id
                 continue
         else:
@@ -78,6 +82,9 @@ def publish_demo_reference(
         assignments = []
         for component_id, identifiers in occurrences.items():
             references_for_component = lessons[component_id]
+            if references and cutoff:
+                # Keep the original ordinal-to-placement mapping, then assign the new pairs.
+                references_for_component = sorted(references_for_component, key=lambda row: row["day"] < cutoff)
             if len(identifiers) != len(references_for_component):
                 raise RuntimeError(f"The {form} demo reference does not match the coursework for component {component_id}")
             for occurrence_id, placement in zip(identifiers, references_for_component, strict=True):
@@ -100,13 +107,15 @@ def publish_demo_reference(
 
         models = [assignment_model(version.id, item) for item in assignments]
         version.report = report
+        version.configuration = {"term": snapshot["term"], "calendar": snapshot["calendar"]}
         version.revision += 1
         reference_ids[form] = version.id
         if references:
-            _correct_reference_cancellations(db, version, models, replaced_holiday)
+            _correct_reference_calendar(db, version, models, replaced_holiday, previous_start)
             record_audit(db, actor_id, "schedule.demo_calendar_corrected", "schedule", version.id,
-                         before={"holiday": replaced_holiday.isoformat()},
-                         after={"holidays": list(term["holidays"])})
+                         before={"holiday": replaced_holiday.isoformat() if replaced_holiday else None,
+                                 "starts_on": previous_start.isoformat() if previous_start else term["starts_on"]},
+                         after={"holidays": list(term["holidays"]), "starts_on": term["starts_on"]})
             db.flush()
             continue
 
@@ -116,14 +125,13 @@ def publish_demo_reference(
         ) for identifier in cohort_ids)
         version.status = "published"
         version.published_at = timestamp
-        version.configuration = {"term": snapshot["term"], "calendar": snapshot["calendar"]}
         record_audit(db, actor_id, "schedule.published", "schedule", version.id,
                      before={"status": "draft"}, after={"status": "published", "cohort_ids": cohort_ids})
         db.flush()
     return reference_ids
 
 
-def _correct_reference_cancellations(db, version, expected, old_holiday):
+def _correct_reference_calendar(db, version, expected, old_holiday, previous_start):
     saved = {row.occurrence_id: row for row in db.scalars(select(m.Assignment).where(
         m.Assignment.version_id == version.id,
     ))}
@@ -131,11 +139,14 @@ def _correct_reference_cancellations(db, version, expected, old_holiday):
     def placement(row):
         return row.day, row.slot, row.room_id, row.starts_at, row.ends_at, row.pinned
 
-    if saved.keys() != {row.occurrence_id for row in expected} or any(
+    existing = [row for row in expected if previous_start is None or row.day >= previous_start]
+    if saved.keys() != {row.occurrence_id for row in existing} or any(
         placement(saved[row.occurrence_id]) != placement(row)
-        or saved[row.occurrence_id].cancelled != (row.day == old_holiday)
-        for row in expected
+        or saved[row.occurrence_id].cancelled != (row.day == old_holiday if old_holiday else row.cancelled)
+        for row in existing
     ):
         raise RuntimeError(f"Cannot correct the demo calendar because reference {version.id} has changed")
-    for row in expected:
+    for row in existing:
         saved[row.occurrence_id].cancelled = row.cancelled
+    if previous_start:
+        db.add_all(row for row in expected if row.day < previous_start)

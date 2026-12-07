@@ -8,6 +8,7 @@ from conftest import HASH, PASSWORD
 from sqlalchemy import func, select
 
 from app import demo
+from app.calendar.rules import week_index
 from app.db import models as m
 from app.demo_synthetic import load_fixture, populate_synthetic_demo
 from app.jobs.generation import execute_run
@@ -23,11 +24,12 @@ def fast_demo_credentials(monkeypatch):
 
 def test_reference_schedule_covers_all_weeks_and_only_cancels_independence_day():
     fixture = load_fixture()
-    start, end = date(2026, 9, 7), date(2026, 12, 25)
+    start, end = date(2026, 9, 1), date(2026, 12, 25)
+    first_monday = date(2026, 8, 31)
     independence_day = date(2026, 9, 21)
     assert fixture["term"]["starts_on"] == start.isoformat()
     assert fixture["term"]["ends_on"] == end.isoformat()
-    assert fixture["term"]["teaching_weeks"] == 16
+    assert fixture["term"]["teaching_weeks"] == 17
     assert set(fixture["term"]["holidays"]) == {independence_day.isoformat()}
 
     taught_weeks = defaultdict(set)
@@ -38,17 +40,18 @@ def test_reference_schedule_covers_all_weeks_and_only_cancels_independence_day()
         pattern = series[lesson["series_id"]]
         actual[pattern["id"], day, lesson["cancelled"]] += 1
         if not lesson["cancelled"]:
-            taught_weeks[pattern["course_group_id"]].add((day - start).days // 7)
+            taught_weeks[pattern["course_group_id"]].add((day - first_monday).days // 7)
 
     expected = Counter()
-    for week in range(16):
+    for week in range(17):
         parity = "numerator" if week % 2 == 0 else "denominator"
         for pattern in series.values():
             if pattern["parity"] in {"both", parity}:
-                day = start + timedelta(weeks=week, days=pattern["weekday"])
-                expected[pattern["id"], day, day == independence_day] += 1
+                day = first_monday + timedelta(weeks=week, days=pattern["weekday"])
+                if day >= start:
+                    expected[pattern["id"], day, day == independence_day] += 1
     assert actual == expected
-    assert taught_weeks == {group["id"]: set(range(16)) for group in fixture["groups"]}
+    assert taught_weeks == {group["id"]: set(range(17)) for group in fixture["groups"]}
 
 
 def test_synthetic_demo_generates_both_timetables(client, database, fast_demo_credentials):
@@ -94,7 +97,7 @@ def test_synthetic_demo_generates_both_timetables(client, database, fast_demo_cr
         pe = [row for row in loads if row.lesson_type == "pe"]
         assert len(pe) == (1 if course["year"] <= 2 else 0)
         if pe:
-            assert pe[0].teacher_id is None and pe[0].semester_hours == 64
+            assert pe[0].teacher_id is None and pe[0].semester_hours == 68
         hands_on = [row for row in loads if row.lesson_type in {"practical", "lab"}]
         assert {row.lesson_type for row in hands_on} == {"practical", "lab"}
         reference = next(
@@ -153,18 +156,18 @@ def test_synthetic_demo_generates_both_timetables(client, database, fast_demo_cr
         )
         total_assignments += len(assignments)
         pe_weeks = defaultdict(list)
-        hands_on_days = defaultdict(Counter)
+        taught_weeks = defaultdict(set)
         hands_on_slots = defaultdict(list)
         start = date.fromisoformat(fixture["term"]["starts_on"])
         for assignment, workload in assignments:
-            week = (assignment.day - start).days // 7
+            week = week_index(start, assignment.day)
+            if not assignment.cancelled:
+                taught_weeks[workload.course_group_id].add(week)
             if workload.lesson_type == "pe":
                 assert assignment.room_id is None
                 pe_weeks[(workload.course_group_id, week)].append(assignment.day)
             elif workload.lesson_type in {"practical", "lab"}:
                 assert assignment.room_id is not None
-                for kind in ("all", workload.lesson_type):
-                    hands_on_days[(workload.course_group_id, week, kind)][assignment.day.weekday()] += 1
                 if not assignment.cancelled:
                     hands_on_slots[(workload.course_group_id, week)].append(
                         (assignment.day, assignment.slot)
@@ -174,17 +177,13 @@ def test_synthetic_demo_generates_both_timetables(client, database, fast_demo_cr
         eligible = {cohorts[row["group_code"]] for row in fixture["groups"]
                     if row["study_form"] == form and row["year"] <= 2}
         assert pe_weeks.keys() == {
-            (group, week) for group in eligible for week in range(16)
+            (group, week) for group in eligible for week in range(17)
         }
         assert all(len(days) == len(set(days)) == 2 for days in pe_weeks.values())
         assert all(len(slots) == len(set(slots)) for slots in hands_on_slots.values())
+        assert taught_weeks == {group: set(range(17)) for group in group_ids}
 
-        for counts in hands_on_days.values():
-            daily_counts = [counts[day] for day in fixture["term"]["weekdays"]]
-            assert max(daily_counts) - min(daily_counts) <= 1, daily_counts
-
-
-    assert total_assignments == 2464
+    assert total_assignments == 2599
 
 
 @pytest.mark.parametrize(("form", "year", "stage"), [
@@ -280,7 +279,7 @@ def test_reseeding_expands_existing_demo_without_replacing_publications(
     assert expanded["created_accounts"] == 346
     assert expanded["published_versions"] == first["published_versions"]
     assert all(credentials[email] == value for email, value in original_credentials.items())
-    assert database.scalar(select(func.count()).select_from(m.Assignment)) == 2464
+    assert database.scalar(select(func.count()).select_from(m.Assignment)) == 2599
 
     assert database.scalar(select(m.CourseGroup.capacity).where(m.CourseGroup.group_code == "SYN-CS-Y1")) == 112
     for model, membership in (
@@ -357,6 +356,56 @@ def test_reseeding_preserves_old_calendar_when_a_custom_schedule_uses_it(databas
 
     assert {row.day for row in database.scalars(select(m.Holiday))} == {old_closure}
     assert database.get(m.ScheduleVersion, custom.id).name == "Custom draft"
+
+
+@pytest.mark.parametrize(("publish_reference", "legacy_holiday"), [(True, False), (False, True)])
+def test_reseeding_adds_partial_week_without_moving_published_lessons(
+    database, fast_demo_credentials, publish_reference, legacy_holiday,
+):
+    fixture = load_fixture()
+    legacy_start = date(2026, 9, 7)
+    legacy_lessons = [row for row in fixture["lessons"] if row["day"] >= legacy_start.isoformat()]
+    legacy_counts = Counter(row["series_id"] for row in legacy_lessons)
+    legacy = {
+        **fixture,
+        "term": {**fixture["term"], "starts_on": legacy_start.isoformat(), "teaching_weeks": 16},
+        "lessons": legacy_lessons,
+        "series": [{**row, "semester_hours": 2 * legacy_counts[row["id"]]} for row in fixture["series"]],
+    }
+    if legacy_holiday:
+        closure = "2026-10-14"
+        legacy["term"]["holidays"] = [closure]
+        legacy["lessons"] = [{**row, "cancelled": row["day"] == closure} for row in legacy_lessons]
+    original = populate_synthetic_demo(database, legacy, {}, publish_reference=True)
+    database.commit()
+
+    def placements():
+        return {
+            row.id: (row.version_id, row.occurrence_id, row.day, row.slot,
+                     row.starts_at, row.ends_at, row.room_id, row.cancelled)
+            for row in database.scalars(select(m.Assignment))
+        }
+
+    before = placements()
+    assert len(before) == 2464
+    for _ in range(2):
+        populate_synthetic_demo(database, fixture, {}, publish_reference=publish_reference)
+        database.commit()
+
+    after = placements()
+    assert {key: value for key, value in after.items() if value[2] >= legacy_start} == {
+        key: (*value[:-1], value[2] == date(2026, 9, 21)) for key, value in before.items()
+    }
+    assert {value[2] for value in after.values() if value[2] < legacy_start} == {
+        date(2026, 9, day) for day in range(1, 5)
+    }
+    assert len(after) == len(fixture["lessons"])
+    assert {term.starts_on for term in database.scalars(select(m.Term))} == {date(2026, 9, 1)}
+    assert [period.starts_on for period in database.scalars(select(m.TeachingPeriod))] == [date(2026, 9, 1)] * 2
+    versions = {version.id: version for version in database.scalars(select(m.ScheduleVersion))}
+    assert set(versions) == set(original["published_versions"].values())
+    assert all(version.report["complete"] and version.configuration["term"]["starts_on"] == "2026-09-01"
+               for version in versions.values())
 
 
 @pytest.mark.parametrize("preexisting_rooms", [0, 1, 2])
