@@ -120,7 +120,7 @@ def test_version_reads_scoping_and_draft_privacy(client, review):
     assert len(data.json()["items"]) == 4
     assert all(row["version_id"] == review["draft"].id for row in data.json()["items"])
     grid = client.get(path + "/facets").json()["grid"][str(review["term"].id)]
-    assert grid["slots"][2] == {"slot": 3, "starts_at": "12:50", "ends_at": "14:10"}
+    assert grid["slots"][2] == {"slot": 3, "starts_at": "12:50", "ends_at": "14:10", "label": "5–6"}
     assert client.get(f"/api/dean/versions/{review['outside'].id}/facets").status_code == 404
     login(client, "dean.all@example.invalid")
     assert len(client.get("/api/dean/versions").json()) == 3
@@ -177,7 +177,10 @@ def test_mixed_faculty_versions_hide_foreign_lessons_and_summary(client, review)
     draft.cohort_ids = [review["group"].id, review["group_b"].id]
     draft.report = {**draft.report, "hours": [*draft.report["hours"], {
         "component_id": review["workload_b"].id, "required_hours": 2, "remaining_hours": 2
-    }], "unplaced_occurrences": [review["occurrence_b"].id], "complete": False}
+    }], "unplaced_occurrences": [review["occurrence_b"].id], "complete": False,
+        # A PE workload problem of the other faculty's cohort.
+        "issues": [*draft.report.get("issues", []),
+                   {"component_id": review["workload_b"].id, "code": "pe_weekly_hours"}]}
     db.add(m.Assignment(version_id=draft.id, occurrence_id=review["occurrence_b"].id,
         day=date(2026, 9, 7), slot=1, starts_at=time(9, 30), ends_at=time(10, 50),
         room_id=review["room"].id))

@@ -66,17 +66,27 @@ def test_strict_schedule_and_notifications_follow_confirmed_subgroup(
         surname="Սարգսյան", given_name="Անի", confirmed=True,
     ))
     db.commit()
-    assert schedule() == {occurrences["cohort"]}
+    # No lab group assigned yet: the cohort's independent lab stays visible.
+    assert schedule() == {occurrences["cohort"], occurrences["direct_lab"]}
     assert client.put(f'/api/notes/{occurrences["other"]}', json={"content": "QA"}).status_code == 404
 
     student.small_group_id = own_group.id
     db.commit()
+    assert schedule() == {occurrences["cohort"], occurrences["own"], occurrences["direct_lab"]}
+    other_lab = add(m.LabGroup, course_group_id=course.id, label="Other lab", capacity=10)
+    student.lab_group_id = other_lab.id
+    db.commit()
     assert schedule() == {occurrences["cohort"], occurrences["own"]}
+    student.lab_group_id = direct_lab.id
+    db.commit()
+    assert schedule() == {occurrences["cohort"], occurrences["own"], occurrences["direct_lab"]}
+    student.lab_group_id = None
+    db.commit()
     response = client.post("/api/student-groups/transfers", json={
         "small_group_id": other_group.id, "reason": "Schedule conflict",
     })
     assert response.status_code == 200, response.text
-    assert schedule() == {occurrences["cohort"], occurrences["own"]}
+    assert schedule() == {occurrences["cohort"], occurrences["own"], occurrences["direct_lab"]}
 
     login(client, dean.email)
     decision = client.post("/api/student-roster/transfers/decision", json={
@@ -84,4 +94,4 @@ def test_strict_schedule_and_notifications_follow_confirmed_subgroup(
     })
     assert decision.status_code == 200, decision.text
     login(client, student.email)
-    assert schedule() == {occurrences["cohort"], occurrences["other"]}
+    assert schedule() == {occurrences["cohort"], occurrences["other"], occurrences["direct_lab"]}

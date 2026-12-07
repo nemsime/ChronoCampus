@@ -34,3 +34,11 @@ export function shortLecturer(value: string): string {
   if (names.length < 2) return value.trim();
   return names.slice(0, -1).map(name => /^\p{L}\.$/u.test(name) ? name : Array.from(name)[0] + ".").join(" ") + " " + names.at(-1);
 }
+
+/** Academic hours covered by a pair ("3–4" for pair 2 of two-hour pairs); the pair number when unknown. */
+export function pairLabel(slot: number, hoursPerPair?: number | null): string {
+  const hours = Number(hoursPerPair);
+  if (!Number.isInteger(hours) || hours < 1) return String(slot);
+  const first = (slot - 1) * hours + 1, last = slot * hours;
+  return first === last ? String(first) : `${first}–${last}`;
+}
