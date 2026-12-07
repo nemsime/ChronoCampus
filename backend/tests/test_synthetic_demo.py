@@ -1,3 +1,4 @@
+import re
 from collections import Counter, defaultdict
 from datetime import date
 from types import SimpleNamespace
@@ -9,7 +10,7 @@ from sqlalchemy import func, select
 from app import demo
 from app.db import models as m
 from app.demo_synthetic import load_fixture, populate_synthetic_demo
-from app.scheduling.router import execute_run
+from app.jobs.generation import execute_run
 
 
 @pytest.fixture
@@ -338,3 +339,46 @@ def test_reference_publication_matches_fixture_on_separate_local_databases(
     )
     assert notices
     assert notices == Counter(row for row in expected if row[-1])
+
+
+def test_campus_copies_add_independent_faculties_rooms_and_workloads(
+    database, fast_demo_credentials
+):
+    from app.demo_synthetic import scale_fixture
+
+    fixture = load_fixture()
+    scaled = scale_fixture(fixture, 3)
+    assert len(scaled["groups"]) == 3 * len(fixture["groups"])
+    assert len({row["group_code"] for row in scaled["groups"]}) == len(scaled["groups"])
+    assert len({row["room_number"] for row in scaled["rooms"]}) == len(scaled["rooms"])
+    # Copies get lecturers but no student accounts unless asked for.
+    assert Counter(row["role"] for row in scaled["users"]
+                   if row.get("copy"))["student"] == 0
+    assert sum(row["role"] == "student" for row in scale_fixture(fixture, 2, students=True)["users"]) == 1680
+
+    summary = populate_synthetic_demo(database, scaled, {})
+    database.commit()
+    assert summary["cohorts"] == 3 * len(fixture["groups"])
+    count = lambda model: database.scalar(select(func.count()).select_from(model))  # noqa: E731
+    assert count(m.Room) == 3 * len(fixture["rooms"])
+    assert count(m.Faculty) == 6 and count(m.Building) == 3
+    lecturers = list(database.scalars(select(m.Account).where(m.Account.role == "lecturer")))
+    assert len(lecturers) == 3 * 26
+    # Every copy's workloads use only its own lecturers and cohorts, in its own faculties.
+    faculty_of = {group.id: database.get(m.Major, group.major_id).faculty_id
+                  for group in database.scalars(select(m.CourseGroup))}
+    code_of = {group.id: group.group_code for group in database.scalars(select(m.CourseGroup))}
+    email_of = {account.id: account.email for account in lecturers}
+    for workload in database.scalars(select(m.Workload)):
+        suffix = re.search(r"-C(\d+)$", code_of[workload.course_group_id])
+        copy = suffix.group(1) if suffix else "1"
+        faculty = database.get(m.Faculty, faculty_of[workload.course_group_id])
+        assert faculty.code.endswith(f"-C{copy}") == (copy != "1")
+        if workload.teacher_id is not None:
+            identifier = int(email_of[workload.teacher_id].split("-")[2].split("@")[0])
+            assert identifier // 100_000 == int(copy) - 1
+    assert count(m.Workload) == 3 * len({
+        (row["course_group_id"], row["subject_id"], row["teacher_id"], row["lesson_type"],
+         row["small_group_id"], row["lab_group_id"]) for row in fixture["series"]})
+    # Seeding again changes nothing.
+    assert populate_synthetic_demo(database, scaled, {})["created_accounts"] == 0

@@ -35,6 +35,15 @@ def main():
         action="store_true",
         help="Load demo catalogs and workloads without publishing the bundled timetable",
     )
+    synthetic.add_argument(
+        "--copies", type=int, default=1, metavar="N",
+        help="Install N independent copies of the campus (separate faculties, rooms and "
+             "lecturers) to plan a larger university; copies 2..N have no published timetable",
+    )
+    synthetic.add_argument(
+        "--copy-students", action="store_true",
+        help="Also create the copies' student accounts (slow: every password is hashed)",
+    )
     admin = commands.add_parser(
         "create-admin",
         help="Create a local administrator without changing existing accounts",
@@ -56,7 +65,12 @@ def main():
         from app.demo_synthetic import seed_synthetic_demo
 
         credentials = Path(__file__).resolve().parents[1] / ".synthetic-demo-credentials.json"
-        print(json.dumps(seed_synthetic_demo(credentials, inputs_only=args.inputs_only)))
+        if args.copies < 1:
+            parser.error("--copies must be at least 1")
+        print(json.dumps(seed_synthetic_demo(
+            credentials, inputs_only=args.inputs_only, copies=args.copies,
+            students=args.copy_students,
+        )))
     else:
         email = EmailInput(email=args.email).email
         password = getpass("Password (12+ characters): ")
