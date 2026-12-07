@@ -11,9 +11,9 @@ from test_workflow import campus as campus
 from test_workflow import detail, draft, generate, login, queued_run
 
 from app.db import models as m
+from app.jobs.generation import execute_run
 from app.jobs.queue import recover_expired
 from app.observability import telemetry as t
-from app.scheduling.router import execute_run
 
 
 @pytest.fixture

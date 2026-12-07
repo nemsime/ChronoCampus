@@ -602,7 +602,7 @@ Examples: `await qaRequest("/admin/catalog/subjects")` as a student; `await qaRe
 | API-09 | Replay generation POST `/api/admin/schedule/versions/{draftId}/generate` with `revision`, `seed`, `algorithm`, `idempotency_key`. Repeat exact body/key, then change seed with same key. | Same run ID for exact replay; 409 for key conflict. Only one job admitted for original request. |
 | API-10 | Admin DELETE `/api/admin/catalog/users/{disposableUserId}`. | 409 `deactivate_account_instead`; user remains. |
 
-Scope these claims to the active/private and administrator endpoints above. The repository also retains the separate prototype `/api/groups` route; it is not evidence that every route requires login.
+Scope these claims to the active/private and administrator endpoints above.
 
 ## 18. Cleanup and sign-off
 

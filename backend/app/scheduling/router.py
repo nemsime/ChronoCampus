@@ -11,7 +11,7 @@ from app.calendar.rules import lesson_slot, parity
 from app.db import models as m
 from app.db.session import get_db, lock_revision
 from app.db.utc import utc_now
-from app.jobs.generation import cancel_run, enqueue_generation, execute_run  # noqa: F401
+from app.jobs.generation import cancel_run, enqueue_generation
 from app.jobs.models import JobAttempt
 from app.observability.audit import record_audit
 from app.observability.runs import run_view
