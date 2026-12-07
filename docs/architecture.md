@@ -21,7 +21,18 @@ Cost grows with lessons × candidate rooms, so the solver bounds each factor rat
 - **Room cap.** Each workload keeps at most `ROOM_CANDIDATE_LIMIT` (16) suitable rooms: no specialist room it does not need, smallest adequate capacity, and among interchangeable rooms the least requested so far. No current demo workload has more than 14 suitable rooms, so today's inputs are unaffected. A capped workload the greedy construction cannot place gets every suitable room back before the search (`room_candidates.widened_workloads` in the result).
 - **Neighbourhood search.** Inputs above `CP_CANDIDATE_LIMIT` (250,000 candidates) are not solved as one CP-SAT model, whose peak memory (about 2.7 KB per candidate) would exceed `SOLVER_MEMORY_MB`. The greedy timetable is improved one or two cohorts at a time: their lessons are re-optimised with the usual CP-SAT phases while all other lessons stay fixed as occupied rooms, lecturers and audiences. A neighbourhood result is kept only if the whole-campus score (coverage, cohort windows, balance, preferences) does not get worse, so hard constraints and priorities are unchanged. The most windowed cohorts are visited first; a longer term `search_seconds` lets more cohorts be revisited.
 
-`python -m scripts.scale_benchmark --scale 1 2 4 8 16` (from `backend`) clones the synthetic demo campus and reports time, peak memory, unplaced lessons, validation issues and cohort windows for each size.
+`python -m scripts.scale_benchmark --scale 1 2 4 8 16` (from `backend`) clones the synthetic demo campus and reports time, peak memory, unplaced lessons, validation issues and cohort windows for each size. Measured with a 60-second search budget (one container, December 2026):
+
+| Scale | Students | Lessons | Rooms | Preparation | Total | Peak memory | Unplaced / issues | Cohort windows |
+|---|---|---|---|---|---|---|---|---|
+| ×1 | 614 | 1,600 | 23 | 0.9 s | 61 s | 1.08 GB | 0 / 0 | 31 |
+| ×2 | 1,228 | 3,200 | 46 | 3.2 s | 64 s | 0.56 GB | 0 / 0 | 62 |
+| ×4 | 2,456 | 6,400 | 92 | 9.2 s | 70 s | 0.73 GB | 0 / 0 | 0 |
+| ×8 | 4,912 | 12,800 | 184 | 20 s | 81 s | 1.04 GB | 0 / 0 | 0 |
+| ×16 | 9,824 | 25,600 | 368 | 42 s | 104 s | 1.73 GB | 0 / 0 | 0 |
+| ×32 | 19,648 | 51,200 | 736 | 88 s | 151 s | 2.96 GB | 0 / 0 | 0 |
+
+Before these changes ×2 returned only the heuristic fallback and ×4 did not finish in 15 minutes. Up to ×16 fits the default `SOLVER_MEMORY_MB` (2048) and deadline. ×32 exceeds the memory cap: raise `SOLVER_MEMORY_MB` to about 4096, or generate one faculty per draft, since cohorts in separate drafts still see each other's published lessons as occupied resources.
 
 The stored seed, snapshot, dependency versions, single solver worker, and hash support replay. Exact optimization results under a wall-clock cutoff may vary with machine load. Search budget excludes candidate preparation; both durations are reported. A complete solution may still violate soft preferences.
 
