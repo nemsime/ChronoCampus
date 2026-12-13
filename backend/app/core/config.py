@@ -1,4 +1,5 @@
 from functools import lru_cache
+from ipaddress import ip_network
 from pathlib import Path
 from typing import Literal
 
@@ -25,6 +26,9 @@ class Settings(BaseSettings):
     )
     reset_minutes: int = Field(default=30, ge=5, le=120)
     university_email_domains: list[str] = []
+    # Reverse proxies (addresses or CIDR networks) whose X-Forwarded-For is trusted;
+    # "unix" trusts peers without a network address (a proxy on a Unix socket).
+    trusted_proxies: list[str] = []
     strict_student_groups: bool = False
     student_subgroup_max_size: int = Field(default=20, ge=1)
     mail_mode: str = "disabled"
@@ -77,6 +81,28 @@ class Settings(BaseSettings):
         ):
             raise ValueError("invalid_university_email_domain")
         return normalized
+
+    @field_validator("trusted_proxies")
+    @classmethod
+    def normalize_proxies(cls, proxies):
+        normalized = []
+        for proxy in (proxy.strip() for proxy in proxies):
+            if proxy.lower() == "unix":
+                normalized.append("unix")
+                continue
+            try:
+                normalized.append(str(ip_network(proxy, strict=False)))
+            except ValueError:
+                raise ValueError("invalid_trusted_proxy") from None
+        return normalized
+
+    @property
+    def trusted_proxy_networks(self):
+        return [ip_network(proxy) for proxy in self.trusted_proxies if proxy != "unix"]
+
+    @property
+    def trust_unix_proxy(self) -> bool:
+        return "unix" in self.trusted_proxies
 
     @model_validator(mode="after")
     def heartbeat_fits_lease(self):

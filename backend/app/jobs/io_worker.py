@@ -15,7 +15,13 @@ from app.accounts.mail import MailError, decrypt_payload, send_reset
 from app.core.config import get_settings
 from app.core.security import token_hash
 from app.core.shutdown import shutdown_event
-from app.db.models import Account, RateLimit, ResetToken, UserSession
+from app.db.models import (
+    RATE_LIMIT_WINDOW,
+    Account,
+    RateLimit,
+    ResetToken,
+    UserSession,
+)
 from app.db.session import get_engine, lock_revision
 from app.jobs.models import BackgroundJob, MailOutbox, MaintenanceSchedule
 from app.jobs.queue import (
@@ -264,7 +270,7 @@ def _maintenance(engine, claim):
             (
                 RateLimit,
                 RateLimit.key,
-                RateLimit.started_at <= now - timedelta(minutes=15),
+                RateLimit.started_at <= now - RATE_LIMIT_WINDOW,
             ),
             (
                 ResetToken,
