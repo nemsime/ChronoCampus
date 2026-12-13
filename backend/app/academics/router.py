@@ -13,6 +13,7 @@ from app.calendar.rules import academic_start_year, pe_workload_errors
 from app.calendar.settings import (
     AcademicCalendarInput,
     calendar_view,
+    refresh_period_weeks,
     save_calendar,
     setting_key,
     week_settings,
@@ -452,6 +453,9 @@ def save_record(resource, body, db, actor, identifier=None):
         setattr(row, key, value)
     db.add(row)
     db.flush()
+    if resource == "periods":
+        for term_id in {row.term_id, before.get("term_id", row.term_id)}:
+            refresh_period_weeks(db, term_id, actor)
     if equipment is not None:
         db.execute(delete(m.RoomEquipment).where(m.RoomEquipment.room_id == row.id))
         db.add_all(
@@ -488,4 +492,7 @@ def delete_record(resource: str, identifier: int, db: Session = Depends(get_db),
     if resource == "terms":
         db.execute(delete(m.SystemSetting).where(m.SystemSetting.key == setting_key(identifier)))
     db.delete(row)
+    if resource == "periods":
+        db.flush()
+        refresh_period_weeks(db, row.term_id, actor)
     db.commit()

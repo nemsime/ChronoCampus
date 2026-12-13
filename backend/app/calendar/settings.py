@@ -183,17 +183,54 @@ def _teaching_weeks(db, term, calendar, body, periods):
     return counts.pop()
 
 
+def _store_weeks(db, term_id, actor, pattern, weeks, configured):
+    settings = WeekSettings(
+        week_pattern=pattern.week_pattern, first_week=pattern.first_week,
+        teaching_weeks=weeks if weeks != configured else None,
+    )
+    key = setting_key(term_id)
+    row = db.get(m.SystemSetting, key) or m.SystemSetting(key=key)
+    row.value = settings.model_dump_json(exclude_none=True)
+    row.updated_by, row.updated_at = actor.id, utc_now()
+    db.add(row)
+
+
+def refresh_period_weeks(db: Session, term_id: int, actor: m.Account):
+    """Semester setup can change the periods behind a saved term calendar."""
+    if not db.get(m.SystemSetting, setting_key(term_id)):
+        return
+    previous = week_settings(db, term_id)
+    term = db.get(m.Term, term_id)
+    body = AcademicCalendarInput.model_validate(calendar_view(db, term))
+    if previous.teaching_weeks is None and body.week_pattern != "every_other" and not body.exam_weeks:
+        return
+    calendar = db.get(m.CalendarConfig, term.calendar_id)
+    periods = _term_periods(db, term, body, actor)
+    if not periods:
+        return  # No generation is possible until a period is added again.
+    weeks = _teaching_weeks(db, term, calendar, body, periods)
+    old_weeks = previous.teaching_weeks or calendar.teaching_weeks
+    if weeks != old_weeks:
+        _store_weeks(db, term.id, actor, body, weeks, calendar.teaching_weeks)
+        record_audit(db, actor, "academic_calendar.updated", "academic_calendar", term.id,
+                     before={"teaching_weeks": old_weeks}, after={"teaching_weeks": weeks})
+
+
 def save_calendar(db: Session, term: m.Term, body: AcademicCalendarInput, actor: m.Account):
     before = calendar_view(db, term)
     after = body.model_dump(mode="json")
     calendar = db.get(m.CalendarConfig, term.calendar_id)
-    old_weeks = week_settings(db, term.id).teaching_weeks or calendar.teaching_weeks
+    previous = week_settings(db, term.id)
+    old_weeks = previous.teaching_weeks or calendar.teaching_weeks
     periods = _term_periods(db, term, body, actor)
     weeks = _teaching_weeks(db, term, calendar, body, periods)
     # Editing a holiday or changing slot recurrence alone must not mask an
     # existing mismatch between teaching periods and the configured week count.
-    if all(before[k] == after[k] for k in ("starts_on", "ends_on", "exam_weeks", "first_week")) and (
-        (before["week_pattern"] == "every_other") == (body.week_pattern == "every_other")
+    if (
+        previous.teaching_weeks is None
+        and "every_other" not in (previous.week_pattern, body.week_pattern)
+        and not before["exam_weeks"] and not body.exam_weeks
+        and term.starts_on == body.starts_on and term.ends_on == body.ends_on
     ):
         weeks = old_weeks
     term.starts_on, term.ends_on = body.starts_on, body.ends_on
@@ -210,15 +247,7 @@ def save_calendar(db: Session, term: m.Term, body: AcademicCalendarInput, actor:
                 for key, value in item.model_dump().items():
                     setattr(row, key, value)
         db.add_all(model(term_id=term.id, **item.model_dump()) for item in pending.values())
-    settings = WeekSettings(
-        week_pattern=body.week_pattern, first_week=body.first_week,
-        teaching_weeks=weeks if weeks != calendar.teaching_weeks else None,
-    )
-    key = setting_key(term.id)
-    row = db.get(m.SystemSetting, key) or m.SystemSetting(key=key)
-    row.value = settings.model_dump_json(exclude_none=True)
-    row.updated_by, row.updated_at = actor.id, utc_now()
-    db.add(row)
+    _store_weeks(db, term.id, actor, body, weeks, calendar.teaching_weeks)
     record_audit(db, actor, "academic_calendar.updated", "academic_calendar", term.id,
                  before=dict(before, teaching_weeks=old_weeks), after=dict(after, teaching_weeks=weeks))
     return after

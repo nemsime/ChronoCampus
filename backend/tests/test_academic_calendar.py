@@ -127,6 +127,26 @@ def test_group_periods_and_other_terms_are_preserved(admin_client, campus):
     assert len(rows) == 4 and all("2026-09-14" <= r["day"] <= "2026-09-16" for r in rows)
 
 
+def test_period_edits_refresh_the_terms_biweekly_count(admin_client, campus):
+    db = campus["db"]
+    body = dict(DEFAULT, ends_on="2026-10-16", week_pattern="every_other")
+    assert admin_client.put(URL, json=body).json() == body
+    version = db.get(m.ScheduleVersion, draft(admin_client, campus)["id"])
+    assert build_snapshot(db, version)["calendar"]["teaching_weeks"] == 3
+    period = db.scalar(select(m.TeachingPeriod))
+    response = admin_client.put(f"/api/admin/catalog/periods/{period.id}", json={
+        "term_id": 1, "starts_on": body["starts_on"], "ends_on": "2026-09-18",
+    })
+    assert response.status_code == 200, response.text
+    assert build_snapshot(db, version)["calendar"]["teaching_weeks"] == 1
+    assert campus["calendar"].teaching_weeks == 2
+    latest = db.scalar(select(m.AuditEvent).where(
+        m.AuditEvent.action == "academic_calendar.updated").order_by(m.AuditEvent.id.desc()))
+    assert latest.changes["teaching_weeks"] == {"before": 3, "after": 1}
+    assert admin_client.put(URL, json=body).json() == body
+    assert build_snapshot(db, version)["calendar"]["teaching_weeks"] == 1
+
+
 def test_exams_block_moves_and_publication_until_regenerated(admin_client, campus):
     version = draft(admin_client, campus)
     assert generate(admin_client, version, campus)["status"] == "complete"
