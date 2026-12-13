@@ -23,6 +23,7 @@ from app.calendar.rules import (
     week_index,
     window_count,
 )
+from app.scheduling.timetable_rules import rule_costs, rule_limits, teacher_base
 from app.scheduling.validation import (
     occupancy_errors,
     placement_errors,
@@ -481,12 +482,21 @@ def metrics(selected, weights, snapshot):
                         inverted += 1
     quality = snapshot["calendar"].get("quality_weights", {})
     preference = sum(c.preference_cost for c in selected)
+    soft_rules = {name: rule for name, rule in (snapshot.get("rules") or {}).items()
+                  if rule["priority"] == "try"}
+    rule_penalty = 0
+    if soft_rules:
+        base = teacher_base(snapshot)
+        teacher_days = {key: len(slots) + base.get(key, 0)
+                        for key, slots in occupied.items() if key[0].startswith("teacher:")}
+        rule_penalty = sum(rule_costs(soft_rules, cohort_slots, teacher_days).values())
     soft_cost = (
         quality.get("teacher_gaps", 1) * teacher_gaps
         + quality.get("preferences", 1) * preference
         + quality.get("daily_overload", 1) * overload
         + quality.get("lecture_order", 1) * inverted
         + quality.get("late_start", 1) * compactness["cohort_late_starts"]
+        + quality.get("rules", 1) * rule_penalty
     )
     return {
         "placed": len(selected),
@@ -498,8 +508,64 @@ def metrics(selected, weights, snapshot):
         "preference_cost": preference,
         "daily_overload": overload,
         "lecture_order_violations": inverted,
+        "rule_penalty": rule_penalty,
         "soft_cost": soft_cost,
     }
+
+
+def teacher_load(items, snapshot):
+    """Lessons per (teacher resource, day) among `items`."""
+    teacher_of = {c["id"]: f"teacher:{c['teacher_id']}" for c in snapshot["workloads"]
+                  if c["teacher_id"] is not None}
+    load = Counter()
+    for candidate in items:
+        teacher = teacher_of.get(candidate.component_id)
+        if teacher is not None and not candidate.cancelled:
+            load[teacher, candidate.day] += 1
+    return load
+
+
+def rule_terms(model, by_day, snapshot):
+    """Add the timetable rules to the model: hard constraints for "must" rules and
+    the penalty terms (excess lessons, too-long gaps) for "try" rules."""
+    rules = snapshot.get("rules") or {}
+    base = teacher_base(snapshot)
+    penalties = []
+
+    def limit(count, rule, high):
+        if rule["priority"] == "must":
+            model.add(count <= rule["limit"])
+        else:
+            over = model.new_int_var(0, max(0, high), "rule_over")
+            model.add_max_equality(over, [0, count - rule["limit"]])
+            penalties.append(over)
+
+    for (resource, day), slots in by_day.items():
+        if resource.startswith("cohort:"):
+            rule = rules.get("group_daily_max")
+            if rule:
+                limit(sum(slots.values()), rule, len(slots))
+            rule = rules.get("max_gap")
+            if not rule:
+                continue
+            ordered = sorted(slots)
+            for index, first in enumerate(ordered):
+                for last in ordered[index + 1:]:
+                    if last - first - 1 <= rule["limit"]:
+                        continue
+                    between = sum(slots[k] for k in ordered if first < k < last)
+                    if rule["priority"] == "must":
+                        model.add(slots[first] + slots[last] - 1 <= between)
+                    else:
+                        gap = model.new_bool_var("rule_gap")
+                        model.add(gap >= slots[first] + slots[last] - 1 - between)
+                        penalties.append(gap)
+        elif resource.startswith("teacher:"):
+            rule = rules.get("teacher_daily_max")
+            if rule:
+                fixed = base.get((resource, day), 0)
+                limit(sum(slots.values()) + fixed, rule, len(slots) + fixed)
+    return penalties
 
 
 def preferred_limits(snapshot):
@@ -521,10 +587,14 @@ class Occupancy:
     A candidate fits when its occurrence is not yet placed, no chosen candidate holds
     one of its resources at the same date and slot, it agrees with every chosen member
     of its series (series_agree), and a PE component keeps distinct days and at most
-    two lessons per week.
+    two lessons per week. With `limits` (the snapshot's "must" timetable rules) it
+    also keeps every cohort and teacher day inside those limits.
     """
 
-    def __init__(self, items=()):
+    def __init__(self, items=(), limits=None):
+        self.limits = limits
+        if limits is not None:
+            self.cohort_slots, self.teacher_counts = limits.state()
         self.by_occurrence = {}
         self.cells = defaultdict(list)
         self.series = defaultdict(Counter)
@@ -552,8 +622,11 @@ class Occupancy:
                    for other in self.loose_members.get(candidate.series, ())):
                 return False
         cells = self.cells
-        return not any(cells.get((candidate.day, candidate.slot, resource))
-                       for resource in candidate.resources)
+        if any(cells.get((candidate.day, candidate.slot, resource))
+               for resource in candidate.resources):
+            return False
+        return self.limits is None or self.limits.fits(
+            candidate, self.cohort_slots, self.teacher_counts)
 
     def fits_without(self, candidate, removed):
         """fits() as if the candidates in `removed` (id -> candidate) were not chosen."""
@@ -585,6 +658,8 @@ class Occupancy:
         return found
 
     def add(self, candidate):
+        if self.limits is not None:
+            self.limits.add(candidate, self.cohort_slots, self.teacher_counts)
         self.by_occurrence[candidate.occurrence_id] = candidate
         for resource in candidate.resources:
             self.cells[candidate.day, candidate.slot, resource].append(candidate)
@@ -598,6 +673,8 @@ class Occupancy:
             self.pe[candidate.component_id, candidate.pe_week].append(candidate)
 
     def remove(self, candidate):
+        if self.limits is not None:
+            self.limits.add(candidate, self.cohort_slots, self.teacher_counts, sign=-1)
         del self.by_occurrence[candidate.occurrence_id]
         for resource in candidate.resources:
             self.cells[candidate.day, candidate.slot, resource].remove(candidate)
@@ -663,7 +740,7 @@ def greedy_search(pools, snapshot, weights, seed, deadline, iterations=200, prog
         spread = sum(counts[key, candidate.day] for key in keys.get(candidate.component_id, ()))
         return spread, delta, candidate.preference_cost, candidate.slot, candidate.day, candidate.room_id
 
-    state = Occupancy(selected)
+    state = Occupancy(selected, rule_limits(snapshot))
     for identifier in order:
         if identifier in state.by_occurrence:
             continue
@@ -806,7 +883,7 @@ def neighbourhood_search(pools, snapshot, weights, seed, deadline, incumbent, li
             total += size[group]
         freed = {i for group in chosen for i in by_group[group]}
         fixed = [c for c in selected if c.occurrence_id not in freed]
-        state = Occupancy(fixed)
+        state = Occupancy(fixed, rule_limits(snapshot))
         sub_pools = {i: [c for c in pools[i] if state.fits(c)] for i in by_group_order(by_group, chosen)}
         sub_incumbent = [c for c in selected if c.occurrence_id in freed]
         chosen_set = set(chosen)
@@ -814,6 +891,8 @@ def neighbourhood_search(pools, snapshot, weights, seed, deadline, incumbent, li
             **snapshot,
             "workloads": [w for w in snapshot["workloads"] if w["course_group_id"] in chosen_set],
             "cp_candidate_limit": None,
+            # Lessons the rest of the campus keeps, for the teacher daily limit.
+            "rule_base": teacher_load(fixed, snapshot),
         }
         rounds_left = max(1, len(queue) // max(1, len(chosen)) + 1)
         budget = min(remaining, max(NEIGHBOURHOOD_MIN_SECONDS, remaining / rounds_left))
@@ -978,6 +1057,7 @@ def constraint_search(pools, snapshot, weights, seed, deadline, progress=None, i
             daily_counts[resource, week_index(snapshot["term"]["starts_on"], day)][
                 as_date(day).weekday()
             ] = count
+    rule_penalties = rule_terms(model, by_day, snapshot)
     balances = []
     limit = max((c.slot for c, _ in options), default=1)
     for (resource, week), days in daily_counts.items():
@@ -1043,6 +1123,7 @@ def constraint_search(pools, snapshot, weights, seed, deadline, progress=None, i
         + sum(overloads) * quality.get("daily_overload", 1)
         + sum(lecture_order_cost) * quality.get("lecture_order", 1)
         + sum(late_starts) * quality.get("late_start", 1)
+        + sum(rule_penalties) * quality.get("rules", 1)
     )
     objectives = [
         ("coverage", -count),
@@ -1247,6 +1328,17 @@ def _search(snapshot, algorithm, seed, seconds, progress, started,
             pins_compatible = False
             break
         pinned_state.add(pin)
+    limits = rule_limits(snapshot)
+    if pins_compatible and limits is not None and limits.daily_excess(pins):
+        # Pins alone break a "must" daily limit: no timetable can satisfy both, and the
+        # report names the broken rule.
+        return {
+            "status": "INVALID_PINS",
+            "assignments": [],
+            "diagnostics": reasons,
+            "report": validate(snapshot, [pin.assignment() for pin in pins]),
+            "elapsed_seconds": time.perf_counter() - started,
+        }
     if not pins_compatible:
         return {
             "status": "INVALID_PINS",

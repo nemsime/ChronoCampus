@@ -15,6 +15,7 @@ import { designWords } from "./designWords";
 import { deanWords } from "./deanWords";
 import { adminWords } from "./adminWords";
 import { rosterWords } from "./rosterWords";
+import { timetableWords } from "./timetableWords";
 export type Language = "ru" | "hy" | "en";
 const words: Record<string, [string, string, string]> = {
   template_scope_too_large: ["Выберите одну группу или семестр.", "Ընտրեք մեկ խումբ կամ կիսամյակ։", "Choose one group or semester."],
@@ -45,6 +46,7 @@ const words: Record<string, [string, string, string]> = {
   ...deanWords,
   ...adminWords,
   ...rosterWords,
+  ...timetableWords,
   register: ["Создать аккаунт", "Ստեղծել հաշիվ", "Create account"],
   registrationNoGroups: ["Учебные группы ещё не добавлены. Обратитесь к администратору.", "Ուսումնական խմբեր դեռ չկան։ Դիմեք ադմինիստրատորին։", "No academic groups are available yet. Contact an administrator."],
   registrationGroupPrompt: ["Выберите учебную группу", "Ընտրեք ուսումնական խումբը", "Choose your academic group"],

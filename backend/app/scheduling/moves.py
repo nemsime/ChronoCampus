@@ -36,9 +36,26 @@ def move_candidate(db, version, occurrence_id, body):
         raise HTTPException(409, "manual_holiday_move")
     candidates = [record(a) for a in rows if a.occurrence_id != occurrence_id] + [moved]
     report = validate(snapshot, candidates)
+    rule_blocking = []
+    if snapshot.get("rules"):
+        # Timetable rule issues have no occurrence: block the ones this move creates
+        # or makes worse, never the ones the timetable already had.
+        before = _rule_issues(validate(snapshot, [record(a) for a in rows]))
+        rule_blocking = [
+            issue for key, issue in _rule_issues(report).items()
+            if key not in before or issue.get("actual", 0) > before[key].get("actual", 0)
+        ]
     # Issues without an occurrence (pe_missing, teaching_week_count_mismatch,
     # configuration_unconfirmed, ...) come from the catalog, not from placements:
     # no move can cause or fix them, so they do not block one.
     blocking = [issue for issue in report["issues"]
                 if occurrence_id in (issue.get("occurrence_id"), issue.get("other_occurrence_id"))]
-    return existing, moved, report, blocking
+    return existing, moved, report, blocking + rule_blocking
+
+
+def _rule_issues(report):
+    return {
+        (issue["code"], issue.get("course_group_id"), issue.get("teacher_id"), issue["day"]): issue
+        for issue in report["issues"]
+        if issue["code"].startswith("rule_")
+    }

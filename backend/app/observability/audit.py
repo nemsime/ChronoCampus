@@ -7,6 +7,9 @@ from app.observability.telemetry import request_id_var
 
 # Only operational fields are retained. Names/emails/passwords/free text are omitted.
 SAFE_FIELDS = {
+    "group_daily_max",
+    "teacher_daily_max",
+    "max_gap",
     "course_sizes",
     "grouping_mode",
     "transfers_enabled",

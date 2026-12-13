@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 from app.accounts.roles import LECTURER
 from app.calendar.rules import required_pairs
 from app.db import models as m
+from app.scheduling.timetable_rules import timetable_rules
 
 
 def record(row):
@@ -176,6 +177,10 @@ def build_snapshot(
                     },
                 }
             )
+    rules = timetable_rules(db)
+    if rules:
+        # Only present when set, so snapshots without rules keep their old hash.
+        snapshot["rules"] = rules
     snapshot["data_revision"] = db.get(m.DataRevision, 1).revision
     snapshot["model_version"] = 1
     return snapshot
