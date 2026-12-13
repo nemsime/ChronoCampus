@@ -4,7 +4,7 @@ from datetime import date
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import func, select
+from sqlalchemy import false, func, select
 from sqlalchemy.orm import Session
 
 from app.accounts.dependencies import administrator, current_user
@@ -278,7 +278,7 @@ def close_teaching(
                 m.Workload.course_group_id.in_(groups),
                 m.Assignment.day >= body.starts_on,
                 m.Assignment.day <= body.ends_on,
-                m.Assignment.cancelled.is_(False),
+                m.Assignment.cancelled == false(),
             )
         )
     )

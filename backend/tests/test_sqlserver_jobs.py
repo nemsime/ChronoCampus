@@ -18,6 +18,8 @@ from sqlalchemy import create_engine, event, func, select, text, update
 from sqlalchemy.engine import URL
 from sqlalchemy.orm import Session
 
+from app.academics.router import read_academic_calendar, update_academic_calendar
+from app.calendar.settings import AcademicCalendarInput
 from app.core.config import get_settings
 from app.db import models as m
 from app.db.session import get_db, lock_revision
@@ -32,6 +34,7 @@ from app.jobs.queue import (
     renew_lease,
 )
 from app.main import app
+from app.scheduling.change_api import ClosureInput, close_teaching
 from app.scheduling.router import GenerateInput
 
 
@@ -161,6 +164,41 @@ def seed_campus(engine):
         result = {"email": admin.email, "group": group.id, "term": term.id}
         db.commit()
         return result
+
+
+def test_sql_calendar_closure_skips_holiday_cancellations(queue_engine):
+    campus = seed_campus(queue_engine)
+    with Session(queue_engine, expire_on_commit=False) as db:
+        admin = db.scalar(select(m.Account).where(m.Account.email == campus["email"]))
+        term_id = campus["term"]
+        calendar = read_academic_calendar(term_id, db)
+        calendar.update(
+            week_pattern="alternating",
+            holidays=[{"day": "2026-10-20", "name": "Holiday"}],
+            exam_weeks=[{"starts_on": "2026-10-22", "ends_on": "2026-10-23"}],
+        )
+        update_academic_calendar(term_id, AcademicCalendarInput(**calendar), db, admin)
+        assert read_academic_calendar(term_id, db) == calendar
+        version = m.ScheduleVersion(term_id=term_id, name="Closure",
+                                    cohort_ids=[campus["group"]], configuration={})
+        db.add(version)
+        component = db.scalar(select(m.Workload).where(m.Workload.term_id == term_id))
+        for ordinal, day in enumerate((19, 20)):
+            occurrence = m.Occurrence(component_id=component.id, ordinal=ordinal)
+            db.add(occurrence)
+            db.flush()
+            db.add(m.Assignment(
+                version_id=version.id, occurrence_id=occurrence.id, day=date(2026, 10, day),
+                slot=1, starts_at=time(9), ends_at=time(10, 20), cancelled=day == 20,
+            ))
+        db.commit()
+        result = close_teaching(version.id, ClosureInput(
+            revision=version.revision, cohort_ids=version.cohort_ids, reason="Campus closed",
+            starts_on=date(2026, 10, 19), ends_on=date(2026, 10, 20),
+        ), admin, db)
+        assert result["affected"] == 1
+        remaining = db.scalars(select(m.Assignment).where(m.Assignment.version_id == version.id)).one()
+        assert remaining.day == date(2026, 10, 20) and remaining.cancelled
 
 
 def test_sql_generation_survives_api_restart_and_publishes_bounded_reads(queue_engine, monkeypatch, tmp_path):
