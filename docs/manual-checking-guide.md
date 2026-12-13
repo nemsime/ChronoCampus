@@ -121,6 +121,7 @@ Edit `backend/.env` privately before continuing:
 | `PUBLIC_URL` | `http://localhost:3000` for the steps below. |
 | `CORS_ORIGINS` | Include the chosen frontend origin, e.g. `["http://localhost:3000"]`. |
 | `COOKIE_SECURE` | `false` for local HTTP; HTTPS deployment needs `true`. |
+| `TRUSTED_PROXIES` | `[]` locally. Behind a reverse proxy, list only its addresses, e.g. `["10.0.0.5"]`, or `["unix"]` for a Unix socket, so sign-in limits apply per real client. Start Uvicorn with `--no-proxy-headers`, as the Dockerfile and local launcher do. |
 | `UNIVERSITY_EMAIL_DOMAINS` | Include the test account domain; `["example.invalid"]` is for fictional local accounts. |
 | `MAIL_MODE` | `file` for local recovery checks; messages stay in `backend/.mail`. |
 | Job settings | Keep defaults initially; record any overrides used in recovery tests. |

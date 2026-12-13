@@ -1,6 +1,6 @@
 """Persistent domain model. Legacy catalog names/keys remain stable during migration."""
 
-from datetime import date, datetime, time
+from datetime import date, datetime, time, timedelta
 
 from sqlalchemy import (
     CHAR,
@@ -172,6 +172,10 @@ class ResetToken(Base):
     expires_at: Mapped[datetime] = mapped_column(UTCDateTime)
     used: Mapped[bool] = mapped_column(default=False)
     created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=utc_now)
+
+
+# Counters older than this restart; the io worker purges them after the same window.
+RATE_LIMIT_WINDOW = timedelta(minutes=15)
 
 
 class RateLimit(Base):
