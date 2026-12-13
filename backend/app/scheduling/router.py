@@ -22,6 +22,12 @@ from app.scheduling.snapshot import (
     current_assignments,
     record,
 )
+from app.scheduling.timetable_rules import (
+    TimetableRulesInput,
+    rules_view,
+    save_timetable_rules,
+    timetable_rules,
+)
 from app.scheduling.validation import validate
 
 router = APIRouter(tags=["scheduling"])
@@ -279,6 +285,31 @@ def calendar_slots(calendar_id: int, count: int = 6, db: Session = Depends(get_d
         except ValueError:
             break
     return result
+
+
+@router.get("/admin/timetable-rules", dependencies=[Depends(administrator)])
+def read_timetable_rules(db: Session = Depends(get_db)):
+    return rules_view(timetable_rules(db))
+
+
+@router.put("/admin/timetable-rules")
+def update_timetable_rules(
+    body: TimetableRulesInput,
+    db: Session = Depends(get_db),
+    actor: m.Account = Depends(administrator),
+):
+    # The rules are a shared generator input, so saving them advances the revision.
+    lock_revision(db)
+    db.refresh(actor)
+    administrator(actor)
+    before = rules_view(timetable_rules(db))
+    save_timetable_rules(db, actor, body.data())
+    db.flush()
+    after = rules_view(timetable_rules(db))
+    record_audit(db, actor, "timetable_rules.updated", "system_settings", None,
+                 before=before, after=after)
+    db.commit()
+    return after
 
 
 @router.get("/admin/schedule/runs/{identifier}", dependencies=[Depends(administrator)])

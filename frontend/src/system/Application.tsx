@@ -18,6 +18,7 @@ import {
   ShieldCheck,
   Lightbulb,
   UsersRound,
+  SlidersHorizontal,
 } from "lucide-react";
 import {
   Account,
@@ -35,6 +36,7 @@ import { Planner } from "./Planner";
 import { PersonalSchedule } from "./Schedule";
 import { Overview } from "./Overview";
 import { StudentGroups, StudentRoster } from "./StudentGrouping";
+import { TimetableRules } from "./TimetableRules";
 import { DeanTimetables } from "./Dean";
 import { Suggestions } from "./Suggestions";
 import { Feedback } from "./Feedback";
@@ -56,6 +58,7 @@ export function navigationForRole(role: Account["role"], strictStudentGroups = f
       { id: "planner", icon: Settings, group: "navigationMain" },
       { id: "university", icon: Landmark, group: "navigationAdmin" },
       { id: "semester", icon: CalendarRange, group: "navigationAdmin" },
+      { id: "timetableRules", icon: SlidersHorizontal, group: "navigationAdmin" },
       { id: "diagnostics", icon: Activity, group: "navigationAdmin" },
       { id: "suggestions", icon: Lightbulb, group: "navigationAdmin" },
     ] : []),
@@ -319,6 +322,8 @@ function Workspace() {
               <Catalogs key={activePage} mode={activePage} onCreateDraft={termId => navigate("planner", null, { createDraft: true, termId })} />
             ) : activePage === "planner" && account.role === "admin" ? (
               <Planner initialVersionId={plannerVersion} createOnOpen={plannerStart.createDraft} initialTermId={plannerStart.termId} onOpenSetup={() => navigate("semester")} />
+            ) : activePage === "timetableRules" && account.role === "admin" ? (
+              <TimetableRules />
             ) : activePage === "diagnostics" && account.role === "admin" ? (
               <Diagnostics />
             ) : activePage === "timetables" && account.role === "dean" ? (

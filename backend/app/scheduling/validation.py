@@ -14,6 +14,7 @@ from app.calendar.rules import (
     teaching_dates,
     week_index,
 )
+from app.scheduling.timetable_rules import rule_issues
 
 
 def _audience_sizes(snapshot):
@@ -230,6 +231,7 @@ def validate(snapshot: dict, assignments: list[dict]) -> dict:
     by_day = defaultdict(lambda: {"room": defaultdict(list), "teacher": defaultdict(list),
                                   "group": defaultdict(list)})
     cohort_slots = defaultdict(set)
+    teacher_days = Counter()
     pe_days, pe_weeks = Counter(), Counter()
     if not components:
         issues.append({"code": "workload_empty"})
@@ -343,6 +345,17 @@ def validate(snapshot: dict, assignments: list[dict]) -> dict:
             if component["teacher_id"] is not None:
                 bucket["teacher"][component["teacher_id"]].append(index)
             cohort_slots[component["course_group_id"], as_date(assignment["day"])].add(assignment["slot"])
+            if component["teacher_id"] is not None:
+                teacher_days[component["teacher_id"], as_date(assignment["day"])] += 1
+    rules = snapshot.get("rules") or {}
+    if rules.get("teacher_daily_max"):
+        # A teacher's published lessons in other cohorts count on the days this
+        # timetable also gives the teacher a lesson.
+        for item in snapshot.get("external", ()):
+            key = item.get("teacher_id"), as_date(str(item["day"])[:10])
+            if key in teacher_days and not item.get("cancelled"):
+                teacher_days[key] += 1
+    issues.extend(rule_issues(rules, cohort_slots, teacher_days))
     lookup = {a["occurrence_id"]: a for a in assignments}
     for pin in snapshot["pins"]:
         candidate = lookup.get(pin["occurrence_id"])
