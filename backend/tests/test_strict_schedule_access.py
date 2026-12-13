@@ -95,3 +95,50 @@ def test_strict_schedule_and_notifications_follow_confirmed_subgroup(
     assert decision.status_code == 200, decision.text
     login(client, student.email)
     assert schedule() == {occurrences["cohort"], occurrences["other"], occurrences["direct_lab"]}
+
+
+def test_web_roster_switch_controls_student_schedule_access(client, campus):
+    db, term, course, student = (
+        campus[key] for key in ("db", "term", "group", "student")
+    )
+    add = campus["add"]
+    version = add(m.ScheduleVersion, name="Switch test", term_id=term.id,
+                  status="published", cohort_ids=[course.id])
+    add(m.PublishedGroup, term_id=term.id, course_group_id=course.id, version_id=version.id)
+    workload = add(
+        m.Workload, term_id=term.id, course_group_id=course.id,
+        subject_id=campus["subject"].id, teacher_id=campus["teacher"].id,
+        semester_hours=2, lesson_type="lecture",
+    )
+    occurrence = add(m.Occurrence, component_id=workload.id, ordinal=1)
+    add(m.Assignment, version_id=version.id, occurrence_id=occurrence.id,
+        day=term.starts_on, slot=1, starts_at=time(9), ends_at=time(10),
+        room_id=campus["room"].id)
+    db.commit()
+
+    def schedule():
+        login(client, student.email)
+        response = client.get("/api/schedule")
+        assert response.status_code == 200, response.text
+        return {row["occurrence_id"] for row in response.json()}
+
+    def switch(enabled):
+        login(client, "admin@example.invalid")
+        response = client.put("/api/student-roster/mode", json={"enabled": enabled})
+        assert response.status_code == 200, response.text
+
+    assert schedule() == {occurrence.id}
+    # Rosters on: a student without a confirmed roster record sees nothing.
+    switch(True)
+    assert schedule() == set()
+    # The switch put the open-mode student in the enrollment queue: confirm it.
+    db.expire_all()
+    staged = db.get(StudentEnrollment, student.id)
+    assert (staged.course_group_id, staged.confirmed) == (course.id, False)
+    staged.confirmed = True
+    db.commit()
+    assert schedule() == {occurrence.id}
+    db.query(StudentEnrollment).delete()
+    db.commit()
+    switch(False)
+    assert schedule() == {occurrence.id}

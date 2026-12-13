@@ -20,6 +20,7 @@ from app.accounts.dependencies import (
     check_origin,
     public_account,
 )
+from app.accounts.grouping_settings import roster_enabled
 from app.accounts.mail import MailError, enqueue_reset, validate_configuration
 from app.accounts.recovery import GENERIC_NOTICE, consume_reset, request_reset
 from app.accounts.roles import ROLES, STUDENT
@@ -425,16 +426,13 @@ def registration_groups(db: Session = Depends(get_db)):
 
 
 @router.get("/registration-config")
-def registration_config(response: Response):
+def registration_config(response: Response, db: Session = Depends(get_db)):
     response.headers["Cache-Control"] = "no-store"
-    return {"strict_student_groups": get_settings().strict_student_groups}
+    return {"strict_student_groups": roster_enabled(db, get_settings())}
 
 
-@router.post("/register", status_code=202)
-def register(body: RegistrationInput, request: Request, db: Session = Depends(get_db)):
-    check_origin(request)
-    settings = get_settings()
-    if settings.strict_student_groups:
+def _registration_name(body: RegistrationInput, strict: bool) -> str:
+    if strict:
         if not body.surname or not body.given_name:
             raise HTTPException(422, "student_name_required")
         if body.course_group_id is None:
@@ -442,10 +440,18 @@ def register(body: RegistrationInput, request: Request, db: Session = Depends(ge
         display_name = " ".join(filter(None, (body.surname, body.given_name, body.patronymic)))
         if len(display_name) > 150:
             raise HTTPException(422, "invalid_name")
-    else:
-        if body.display_name is None:
-            raise HTTPException(422, "invalid_name")
-        display_name = body.display_name
+        return display_name
+    if body.display_name is None:
+        raise HTTPException(422, "invalid_name")
+    return body.display_name
+
+
+@router.post("/register", status_code=202)
+def register(body: RegistrationInput, request: Request, db: Session = Depends(get_db)):
+    check_origin(request)
+    settings = get_settings()
+    strict = roster_enabled(db, settings)
+    display_name = _registration_name(body, strict)
     throttle(db, "register-email:" + body.email, limit=5)
     throttle(
         db,
@@ -461,6 +467,10 @@ def register(body: RegistrationInput, request: Request, db: Session = Depends(ge
     # Unusable until verification; hashed before the shared lock is taken.
     placeholder_hash = password_hash(new_token())
     lock_revision(db, changed=False)
+    if roster_enabled(db, settings) != strict:
+        # An admin switched rosters meanwhile: check the form against the new mode.
+        strict = not strict
+        display_name = _registration_name(body, strict)
     account = db.scalar(select(Account).where(Account.email == body.email))
     if account is None:
         if body.course_group_id is not None and db.get(CourseGroup, body.course_group_id) is None:
@@ -471,13 +481,13 @@ def register(body: RegistrationInput, request: Request, db: Session = Depends(ge
             display_name=display_name,
             password_hash=placeholder_hash,
             role=STUDENT,
-            course_group_id=None if settings.strict_student_groups else body.course_group_id,
+            course_group_id=None if strict else body.course_group_id,
             email_verified=False,
             must_change_password=False,
         )
         db.add(account)
         db.flush()
-        if settings.strict_student_groups:
+        if strict:
             stage_enrollment(
                 db, account, course_group_id=body.course_group_id, surname=body.surname,
                 given_name=body.given_name, patronymic=body.patronymic,
@@ -537,7 +547,7 @@ def verify_email(
     account.password_hash = replacement
     account.email_verified = True
     account.must_change_password = False
-    if account.role == STUDENT and get_settings().strict_student_groups:
+    if account.role == STUDENT and roster_enabled(db, get_settings()):
         confirm_enrollment(db, account)
     revoke_sessions(db, account.id)
     record_audit(db, account, "account.email_verified", "users", account.id)

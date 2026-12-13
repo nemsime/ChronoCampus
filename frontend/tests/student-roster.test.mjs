@@ -9,12 +9,12 @@ import { renderToStaticMarkup } from 'react-dom/server';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const { outputFiles } = buildSync({
-  stdin: { contents: `export * from './src/system/Accounts'; export * from './src/system/Application'; export * from './src/system/StudentGrouping'; export { LanguageProvider } from './src/system/i18n';`, resolveDir: root, loader: 'tsx' },
+  stdin: { contents: `export * from './src/system/Accounts'; export * from './src/system/Application'; export * from './src/system/StudentGrouping'; export { rosterWords } from './src/system/rosterWords'; export { LanguageProvider } from './src/system/i18n';`, resolveDir: root, loader: 'tsx' },
   loader: { '.css': 'empty' }, bundle: true, write: false, platform: 'node', format: 'cjs', jsx: 'automatic', external: ['react', 'react-dom', 'lucide-react'],
 });
 const compiled = { exports: {} };
 new Function('require', 'module', 'exports', outputFiles[0].text)(createRequire(import.meta.url), compiled, compiled.exports);
-const { registrationPayload, navigationForRole, pageForRole, StudentGroupingNotice, LanguageProvider } = compiled.exports;
+const { registrationPayload, navigationForRole, pageForRole, StudentGroupingNotice, RosterModePanel, confirmRosterMode, saveRosterMode, rosterWords, LanguageProvider } = compiled.exports;
 
 function render(component, props, language) {
   globalThis.localStorage = { getItem: () => language };
@@ -34,10 +34,44 @@ test('strict registration sends identity fields and the intake, while legacy reg
 
 test('flag and role control access to the student subgroup and staff roster pages', () => {
   for (const role of ['admin', 'dean', 'lecturer', 'student']) {
-    assert.ok(navigationForRole(role).every(item => item.id !== 'studentGroups' && item.id !== 'studentRoster'));
+    // Admins always reach the roster page: it holds the switch that turns rosters on.
+    assert.equal(navigationForRole(role).some(item => item.id === 'studentRoster'), role === 'admin');
+    assert.ok(navigationForRole(role).every(item => item.id !== 'studentGroups'));
+    assert.equal(pageForRole('studentRoster', role), role === 'admin' ? 'studentRoster' : 'overview');
     assert.equal(pageForRole('studentGroups', role, true), role === 'student' ? 'studentGroups' : 'overview');
     assert.equal(pageForRole('studentRoster', role, true), ['admin', 'dean'].includes(role) ? 'studentRoster' : 'overview');
   }
+});
+
+test('the roster switch shows the action for each state and asks first, in all three languages', () => {
+  for (const [language, turnOn, turnOff] of [['en', 'Turn on student rosters', 'Turn off student rosters'], ['ru', 'Включить списки студентов', 'Выключить списки студентов'], ['hy', 'Միացնել ուսանողների ցուցակները', 'Անջատել ուսանողների ցուցակները']]) {
+    const off = render(RosterModePanel, { enabled: false, busy: false, save: () => {} }, language);
+    assert.ok(off.includes(turnOn) && !off.includes(turnOff));
+    const on = render(RosterModePanel, { enabled: true, busy: true, save: () => {} }, language);
+    assert.ok(on.includes(turnOff) && !on.includes(turnOn) && on.includes('disabled=""'));
+  }
+  for (const key of ['rosterMode', 'rosterModeOffHelp', 'rosterModeOnHelp', 'rosterModeOnConfirm', 'rosterModeOffConfirm'])
+    assert.ok(rosterWords[key].length === 3 && rosterWords[key].every(Boolean), key);
+});
+
+test('the roster toggle asks before each switch and sends the new mode', async () => {
+  const asked = [];
+  const ask = answer => message => { asked.push(message); return answer; };
+  assert.equal(confirmRosterMode(false, ask(false), key => key), false);
+  assert.equal(confirmRosterMode(true, ask(true), key => key), true);
+  assert.deepEqual(asked, ['rosterModeOnConfirm', 'rosterModeOffConfirm']);
+  const calls = [];
+  const original = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    calls.push({ url, init });
+    return { ok: true, status: 200, json: async () => ({ enabled: true }), headers: { get: () => null } };
+  };
+  try { assert.deepEqual(await saveRosterMode(true), { enabled: true }); }
+  finally { globalThis.fetch = original; }
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, '/api/student-roster/mode');
+  assert.equal(calls[0].init.method, 'PUT');
+  assert.deepEqual(JSON.parse(calls[0].init.body), { enabled: true });
 });
 
 test('schedule notice distinguishes pending enrollment and missing subgroup in all three languages', () => {

@@ -5,7 +5,7 @@ from collections.abc import Callable, Collection
 from io import StringIO
 
 from fastapi import HTTPException
-from sqlalchemy import select, true
+from sqlalchemy import false, select, true
 from sqlalchemy.orm import Session
 
 from app.accounts.distribution import distribute_students, normalized_name
@@ -491,6 +491,46 @@ def _occupied_seats(
         row_id not in excluded_roster and account_id not in accounts
         for row_id, account_id in db.execute(reservation_query)
     )
+
+
+def stage_open_registrations(db: Session) -> None:
+    """Rosters on: students who registered without one wait in the enrollment queue.
+
+    Each keeps the course group chosen at registration, unconfirmed until staff
+    approve it.
+    """
+    missing = db.execute(
+        select(Account.id, Account.course_group_id, Account.display_name)
+        .outerjoin(StudentEnrollment, StudentEnrollment.account_id == Account.id)
+        .where(
+            Account.role == STUDENT,
+            Account.course_group_id.is_not(None),
+            StudentEnrollment.account_id.is_(None),
+        )
+    ).all()
+    db.add_all(
+        StudentEnrollment(
+            account_id=account_id,
+            course_group_id=course_group_id,
+            surname=(name or "")[:100],
+            given_name="",
+        )
+        for account_id, course_group_id, name in missing
+    )
+
+
+def release_pending_enrollments(db: Session) -> None:
+    """Rosters off: an unconfirmed student takes the intake given at registration."""
+    for enrollment, account in db.execute(
+        select(StudentEnrollment, Account)
+        .join(Account, StudentEnrollment.account_id == Account.id)
+        .where(
+            StudentEnrollment.confirmed == false(),
+            Account.course_group_id.is_(None),
+            Account.role == STUDENT,
+        )
+    ):
+        account.course_group_id = enrollment.course_group_id
 
 
 def approve_enrollment(

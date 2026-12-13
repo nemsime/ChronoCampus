@@ -446,3 +446,84 @@ def test_catalog_refuses_deleting_referenced_subgroup(context, database):
     removed = client.delete(f"/api/admin/catalog/subgroups/{group.id}")
     assert removed.status_code == 409
     assert removed.json()["detail"] == "subgroup_in_use"
+
+
+def test_admin_turns_student_rosters_on_and_off_from_the_web(
+    context, database, monkeypatch
+):
+    from app.accounts import dependencies
+
+    client, term_id, (course_id, _) = context
+    # With nothing saved, STRICT_STUDENT_GROUPS decides; here it is off.
+    environment = dependencies.get_settings().model_copy(
+        update={"strict_student_groups": False}
+    )
+    monkeypatch.setattr(dependencies, "get_settings", lambda: environment)
+    monkeypatch.setattr("app.accounts.router.get_settings", lambda: environment)
+    _student(database, "pupil", course_id, "Pupil")
+
+    def switch(enabled):
+        return client.put("/api/student-roster/mode", json={"enabled": enabled})
+
+    def registration():
+        response = client.get("/api/auth/registration-config")
+        return response.json()["strict_student_groups"]
+
+    def roster_import():
+        csv = CSV_HEADER + "C1,Petrosyan,Alex,,petrosyan@example.invalid\n"
+        return client.post(
+            "/api/student-roster/import", json={"term_id": term_id, "csv": csv}
+        )
+
+    assert switch(True).status_code == 401
+    assert registration() is False
+    for account in ("dean1", "pupil"):
+        login(client, account)
+        assert switch(True).status_code == 403
+    assert client.get("/api/student-groups/me").json()["enabled"] is False
+
+    login(client, "admin")
+    assert client.get("/api/student-roster/options").json()["enabled"] is False
+    refused = roster_import()
+    assert refused.status_code == 409
+    assert refused.json()["detail"] == "strict_student_groups_disabled"
+    for body in ({}, {"enabled": "yes"}, {"enabled": 1}, {"enabled": True, "x": 1}):
+        invalid = client.put("/api/student-roster/mode", json=body)
+        assert invalid.status_code == 422, body
+
+    turned_on = switch(True)
+    assert turned_on.status_code == 200, turned_on.text
+    assert turned_on.json() == {"enabled": True}
+    assert registration() is True
+    assert client.get("/api/student-roster/options").json()["enabled"] is True
+    assert roster_import().status_code == 200
+    stored = database.get(SystemSetting, "student_roster_enabled")
+    database.refresh(stored)
+    assert stored.value == "true"
+    assert stored.updated_by == database.scalar(
+        select(Account.id).where(Account.email == "admin@example.invalid")
+    )
+    login(client, "pupil")
+    assert client.get("/api/student-groups/me").json()["enabled"] is True
+
+    # A saved choice wins over the environment default, either way.
+    environment.strict_student_groups = True
+    login(client, "admin")
+    assert switch(False).json() == {"enabled": False}
+    assert registration() is False
+    assert client.get("/api/student-roster/options").json()["enabled"] is False
+    assert roster_import().status_code == 409
+    events = database.scalars(
+        select(AuditEvent)
+        .where(AuditEvent.action == "student_roster.mode_updated")
+        .order_by(AuditEvent.id)
+    ).all()
+    assert [event.changes["roster_enabled"] for event in events] == [
+        {"before": False, "after": True},
+        {"before": True, "after": False},
+    ]
+
+    # An unreadable stored value falls back to the environment.
+    stored.value = "maybe"
+    database.commit()
+    assert registration() is True

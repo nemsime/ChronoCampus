@@ -14,6 +14,7 @@ SAFE_FIELDS = {
     "max_gap",
     "course_sizes",
     "grouping_mode",
+    "roster_enabled",
     "transfers_enabled",
     "transfers_need_approval",
     "subgroup_max_size",

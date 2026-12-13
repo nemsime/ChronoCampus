@@ -144,8 +144,9 @@ def test_note_authorization_is_bounded_and_dean_has_no_personal_notes(admin_clie
             statements.clear()
             result = save_note(occurrence.id, NoteInput(content=text_value), campus["student"], db)
             assert result["content"] == text_value
-            # One revision-lock SELECT, one bounded authorization + note SELECT.
-            assert len(statements) == 2
+            # One revision-lock SELECT, one membership SELECT that also reads the
+            # roster switch, one bounded authorization + note SELECT.
+            assert len(statements) == 3
             assert sum('FROM "LessonAssignment"' in statement for statement in statements) == 1
     finally:
         event.remove(db.get_bind(), "before_cursor_execute", track)

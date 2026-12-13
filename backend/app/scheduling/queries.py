@@ -10,6 +10,7 @@ from sqlalchemy import and_, case, false, func, or_, select, true
 from sqlalchemy.orm import Session
 
 from app.accounts.dependencies import COOKIE
+from app.accounts.grouping_settings import ROSTER_KEY, roster_setting
 from app.accounts.roles import ADMIN, DEAN, LECTURER, ROLES, STUDENT
 from app.accounts.roster_models import StudentEnrollment
 from app.calendar.rules import lesson_slot, parity
@@ -40,16 +41,24 @@ def student_group_confirmed():
     return case((confirmed, 1), else_=0).label("student_group_confirmed")
 
 
+def stored_roster_setting():
+    return (select(m.SystemSetting.value).where(m.SystemSetting.key == ROSTER_KEY)
+            .scalar_subquery().label("roster_setting"))
+
+
 def account_scope(account, db):
     scope = {key: getattr(account, key, None) for key in (
         "id", "role", "course_group_id", "small_group_id", "lab_group_id", "faculty_id"
     )}
-    if account.role == STUDENT and get_settings().strict_student_groups:
-        # Reload membership after the write caller takes the schedule lock.
-        scope.update(db.execute(select(
+    if account.role == STUDENT:
+        # Read the roster switch and, with rosters on, reload membership after the
+        # write caller takes the schedule lock: one SELECT for both.
+        row = dict(db.execute(select(
             U.c.course_group_id, U.c.small_group_id, U.c.lab_group_id,
-            student_group_confirmed(),
+            student_group_confirmed(), stored_roster_setting(),
         ).where(U.c.id == account.id)).mappings().one())
+        if roster_setting(row.pop("roster_setting"), get_settings()):
+            scope.update(row)
     return scope
 
 
@@ -62,15 +71,15 @@ def fresh_scope(db, request):
         select(U.c.id, U.c.role, U.c.course_group_id, U.c.small_group_id,
                U.c.lab_group_id, U.c.faculty_id, U.c.must_change_password,
                select(m.DataRevision.revision).where(m.DataRevision.id == 1)
-               .scalar_subquery().label("revision"))
+               .scalar_subquery().label("revision"),
+               # One round trip: the roster switch and roster confirmation come along.
+               stored_roster_setting(), student_group_confirmed())
         .join(sessions, sessions.c.user_id == U.c.id)
         .where(sessions.c.session_token == token_hash(request.cookies.get(COOKIE, "")),
                sessions.c.is_revoked == false(), sessions.c.expires_at > utc_now(),
                U.c.is_active == true(), U.c.email_verified == true(),
                U.c.role.in_(ROLES))
     )
-    if get_settings().strict_student_groups:
-        statement = statement.add_columns(student_group_confirmed())
     row = db.execute(statement).mappings().first()
     if row is None:
         raise HTTPException(401, "authentication_required", headers=PRIVATE)
@@ -78,7 +87,11 @@ def fresh_scope(db, request):
         raise HTTPException(403, "password_change_required", headers=PRIVATE)
     if row["revision"] is None:
         raise HTTPException(503, "revision_unavailable", headers=PRIVATE)
-    return dict(row)
+    scope = dict(row)
+    if not roster_setting(scope.pop("roster_setting"), get_settings()):
+        # Rosters off: membership needs no roster confirmation.
+        del scope["student_group_confirmed"]
+    return scope
 
 
 def dean_scope_predicate(scope):
