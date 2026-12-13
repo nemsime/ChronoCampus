@@ -7,6 +7,11 @@ from app.observability.telemetry import request_id_var
 
 # Only operational fields are retained. Names/emails/passwords/free text are omitted.
 SAFE_FIELDS = {
+    "course_sizes",
+    "grouping_mode",
+    "transfers_enabled",
+    "transfers_need_approval",
+    "subgroup_max_size",
     "version_id",
     "implemented_in_version_id",
     "role",

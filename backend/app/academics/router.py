@@ -7,6 +7,7 @@ from sqlalchemy.orm import Session
 from app.academics import schemas as s
 from app.accounts.dependencies import administrator, public_account
 from app.accounts.roles import ADMIN, DEAN, LECTURER, STUDENT
+from app.accounts.roster import subgroup_occupancy
 from app.accounts.router import EmailInput, revoke_sessions
 from app.calendar.rules import academic_start_year, pe_workload_errors
 from app.core.security import password_hash
@@ -263,6 +264,13 @@ def validate_domain(db, resource, data, existing, actor):
                 raise HTTPException(409, "group_parent_immutable")
         if data["capacity"] + db.scalar(siblings) > parent.capacity:
             raise HTTPException(422, "subgroup_capacity")
+    if (
+        resource == "subgroups"
+        and existing
+        and data["capacity"] < subgroup_occupancy(db, existing)
+    ):
+        # Shrinking below the students already placed would strand them.
+        raise HTTPException(422, "subgroup_below_members")
     if resource == "groups" and existing and db.scalar(lab_capacity(existing.id)) > data["capacity"]:
         raise HTTPException(422, "subgroup_capacity")
     if resource in {"groups", "subgroups"} and existing:
@@ -396,6 +404,8 @@ def delete_record(resource: str, identifier: int, db: Session = Depends(get_db),
         raise HTTPException(409, "deactivate_account_instead")
     lock_revision(db)
     row = require_record(db, model, identifier)
+    if resource == "subgroups" and subgroup_occupancy(db, row):
+        raise HTTPException(409, "subgroup_has_students")
     if resource == "equipment" and any(
         identifier in equipment_ids
         for equipment_ids in db.scalars(select(m.Workload.equipment_ids))

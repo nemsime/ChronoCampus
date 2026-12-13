@@ -1,7 +1,7 @@
 import csv
 import re
 from collections import Counter, defaultdict
-from collections.abc import Collection
+from collections.abc import Callable, Collection
 from io import StringIO
 
 from fastapi import HTTPException
@@ -158,6 +158,9 @@ def confirm_enrollment(db: Session, account: Account) -> None:
     row = candidates[0]
     if not row.email or row.email != account.email.lower() or _assigned(db, row):
         return
+    if row.small_group_id is None:
+        # Manual grouping: the dean picks the subgroup when approving.
+        return
     subgroup = db.get(SmallGroup, row.small_group_id)
     if subgroup is None or subgroup.course_group_id != row.course_group_id:
         return
@@ -216,9 +219,8 @@ def _plan_groups(
     size: int,
     existing: list[StudentRoster],
     incoming: list[StudentRoster],
+    manual: bool = False,
 ):
-    # Preserve existing subgroup IDs and capacities referenced by scheduling and accounts.
-    distribution = distribute_students([*existing, *incoming], size)
     groups = db.scalars(
         select(SmallGroup)
         .where(SmallGroup.course_group_id == course.id)
@@ -237,6 +239,11 @@ def _plan_groups(
     )
     if len(existing) + len(incoming) + sum(additional.values()) > course.capacity:
         return [], "roster_capacity_conflict"
+    if manual:
+        # Students wait without a subgroup until staff assign them by hand.
+        return [(None, incoming)], None
+    # Preserve existing subgroup IDs and capacities referenced by scheduling and accounts.
+    distribution = distribute_students([*existing, *incoming], size)
     if existing:
         claimed = set(
             db.scalars(
@@ -272,8 +279,10 @@ def import_roster(
     actor: Account,
     term_id: int,
     content: str,
-    max_size: int,
+    size_for: Callable[[int], int],
     domains: Collection[str],
+    *,
+    manual: bool = False,
 ) -> dict:
     raw_rows, errors = _read_csv(content)
     term = db.get(Term, term_id)
@@ -361,20 +370,27 @@ def import_roster(
     if not errors:
         for course, incoming in imported.items():
             groups, error = _plan_groups(
-                db, course, max_size, existing[course.id], incoming
+                db,
+                course,
+                size_for(course.id),
+                existing[course.id],
+                incoming,
+                manual,
             )
             if error:
                 errors.append({"line": lines[incoming[0]], "code": error})
             planned.extend(groups)
     if not errors:
-        new_groups = [group for group, _ in planned if group.id is None]
+        new_groups = [
+            group for group, _ in planned if group is not None and group.id is None
+        ]
         if new_groups:
             lock_revision(db)
             db.add_all(new_groups)
             db.flush()
         for group, students in planned:
             for row in students:
-                row.small_group_id = group.id
+                row.small_group_id = group.id if group is not None else None
                 db.add(row)
     return {
         "imported": 0 if errors else len(lines),
@@ -457,7 +473,7 @@ def approve_enrollment(
     actor: Account,
     account_id: int,
     subgroup_id: int,
-    max_size: int,
+    size_for: Callable[[int], int],
 ) -> StudentEnrollment:
     enrollment = db.get(StudentEnrollment, account_id)
     if enrollment is None:
@@ -493,7 +509,7 @@ def approve_enrollment(
             db,
             group,
             term_id,
-            max_size,
+            size_for(group.course_group_id),
             {account_id},
             {row.id} if row else set(),
         )
@@ -546,7 +562,7 @@ def decide_transfers(
     dean: Account,
     ids: list[int],
     approve: bool,
-    max_size: int,
+    size_for: Callable[[int], int],
 ) -> list[StudentTransfer]:
     transfers = {
         row.id: row
@@ -590,7 +606,7 @@ def decide_transfers(
                 db,
                 target,
                 _latest_term(db, target.course_group_id),
-                max_size,
+                size_for(target.course_group_id),
                 excluded_accounts,
                 excluded_roster,
             )
@@ -608,3 +624,114 @@ def decide_transfers(
         transfer.decided_at = now
         transfer.decided_by = dean.id
     return list(transfers.values())
+
+
+def _move(
+    db: Session, student: Account, enrollment: StudentEnrollment, target: SmallGroup
+) -> None:
+    _apply_membership(db, student, enrollment, target)
+    if enrollment.roster_id is not None:
+        db.get(StudentRoster, enrollment.roster_id).small_group_id = target.id
+
+
+def _has_seat(db: Session, student: Account, enrollment, target, size: int) -> bool:
+    return (
+        _available_seats(
+            db,
+            target,
+            _latest_term(db, target.course_group_id),
+            size,
+            {student.id},
+            {enrollment.roster_id} if enrollment.roster_id is not None else set(),
+        )
+        > 0
+    )
+
+
+def auto_approve_transfer(
+    db: Session, student: Account, transfer: StudentTransfer, size: int
+) -> None:
+    """Apply a transfer straight away when no approval is required and a seat is free."""
+    enrollment = db.get(StudentEnrollment, student.id)
+    target = db.get(SmallGroup, transfer.target_group_id)
+    if not _has_seat(db, student, enrollment, target, size):
+        return
+    _move(db, student, enrollment, target)
+    transfer.status = "approved"
+    transfer.decided_at = utc_now()
+
+
+def move_student(
+    db: Session,
+    actor: Account,
+    account_id: int,
+    subgroup_id: int,
+    size_for: Callable[[int], int],
+) -> Account:
+    """Staff place a confirmed student in another subgroup without a request."""
+    enrollment = db.get(StudentEnrollment, account_id)
+    student = db.get(Account, account_id)
+    if enrollment is None or student is None:
+        raise HTTPException(404, "student_not_found")
+    ensure_course_scope(db, actor, enrollment.course_group_id)
+    if (
+        not enrollment_confirmed(student, enrollment)
+        or not student.is_active
+        or student.role != STUDENT
+    ):
+        raise HTTPException(409, "group_not_confirmed")
+    target = get_subgroup(db, subgroup_id, enrollment.course_group_id)
+    if target.id == student.small_group_id:
+        return student
+    if not _has_seat(
+        db, student, enrollment, target, size_for(enrollment.course_group_id)
+    ):
+        raise HTTPException(409, "subgroup_full")
+    _move(db, student, enrollment, target)
+    now = utc_now()
+    for transfer in db.scalars(
+        select(StudentTransfer).where(
+            StudentTransfer.account_id == account_id,
+            StudentTransfer.status == "pending",
+        )
+    ):
+        # The placement supersedes whatever the student asked for.
+        transfer.status = "rejected"
+        transfer.decided_at = now
+        transfer.decided_by = actor.id
+    return student
+
+
+def course_students(db: Session, actor: Account, course_id: int) -> list[dict]:
+    ensure_course_scope(db, actor, course_id)
+    return [
+        {
+            "id": account.id,
+            "display_name": account.display_name,
+            "email": account.email,
+            "small_group_id": account.small_group_id,
+        }
+        for account in db.scalars(
+            select(Account)
+            .join(StudentEnrollment, StudentEnrollment.account_id == Account.id)
+            .where(
+                StudentEnrollment.course_group_id == course_id,
+                StudentEnrollment.confirmed == true(),
+                Account.course_group_id == course_id,
+                Account.role == STUDENT,
+                Account.is_active == true(),
+            )
+            .order_by(Account.display_name, Account.id)
+        )
+    ]
+
+
+def subgroup_occupancy(db: Session, subgroup: SmallGroup) -> int:
+    return _occupied_seats(
+        db,
+        subgroup.course_group_id,
+        _latest_term(db, subgroup.course_group_id),
+        subgroup.id,
+        set(),
+        set(),
+    )

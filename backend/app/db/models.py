@@ -499,3 +499,13 @@ class LessonOverride(Base):
     event_id: Mapped[int] = mapped_column(ForeignKey('ScheduleChangeEvent.id'))
     occurrence_id: Mapped[int] = mapped_column(ForeignKey('LessonOccurrence.id'))
     original: Mapped[dict] = mapped_column(JSON)
+
+
+class SystemSetting(Base):
+    """Admin-editable setting; absent rows fall back to environment configuration."""
+
+    __tablename__ = "SystemSetting"
+    key: Mapped[str] = mapped_column(String(100), primary_key=True)
+    value: Mapped[str] = mapped_column(Unicode(4000))
+    updated_by: Mapped[int | None] = mapped_column(ForeignKey("User.id"))
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime, default=utc_now)
