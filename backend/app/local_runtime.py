@@ -196,7 +196,9 @@ def supervise(launch):
             commands = [
                 ("coordinator", [python, "-m", "app.jobs.coordinator"], ROOT / "backend"),
                 ("io", [python, "-m", "app.jobs.io_worker"], ROOT / "backend"),
-                ("api", [python, "-m", "uvicorn", "app.main:app", "--host", "127.0.0.1", "--port", "8000"], ROOT / "backend"),
+                # Vite passes browser X-Forwarded-For through; only TRUSTED_PROXIES may honour it.
+                ("api", [python, "-m", "uvicorn", "app.main:app", "--no-proxy-headers",
+                         "--host", "127.0.0.1", "--port", "8000"], ROOT / "backend"),
                 ("frontend", [shutil.which("node"), str(ROOT / "frontend/node_modules/vite/bin/vite.js"),
                               "--host", "127.0.0.1", "--port", "3000", "--strictPort"], ROOT / "frontend"),
             ]

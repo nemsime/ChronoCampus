@@ -23,4 +23,5 @@ RUN python -m pip install --no-cache-dir ".[dev]"
 
 EXPOSE 8000
 
-CMD ["python", "-m", "uvicorn", "app.main:app", "--reload", "--host", "0.0.0.0", "--port", "8000"]
+# Client addresses come only from TRUSTED_PROXIES (app/core/client_ip.py).
+CMD ["python", "-m", "uvicorn", "app.main:app", "--reload", "--no-proxy-headers", "--host", "0.0.0.0", "--port", "8000"]
