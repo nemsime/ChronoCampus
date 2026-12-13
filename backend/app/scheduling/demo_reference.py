@@ -8,7 +8,7 @@ from sqlalchemy import select
 from app.db import models as m
 from app.observability.audit import record_audit
 from app.scheduling.router import assignment_model
-from app.scheduling.snapshot import build_snapshot
+from app.scheduling.snapshot import build_snapshot, publication_configuration
 from app.scheduling.validation import validate
 
 
@@ -107,7 +107,7 @@ def publish_demo_reference(
 
         models = [assignment_model(version.id, item) for item in assignments]
         version.report = report
-        version.configuration = {"term": snapshot["term"], "calendar": snapshot["calendar"]}
+        version.configuration = publication_configuration(snapshot)
         version.revision += 1
         reference_ids[form] = version.id
         if references:

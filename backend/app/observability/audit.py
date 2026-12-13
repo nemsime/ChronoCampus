@@ -7,6 +7,8 @@ from app.observability.telemetry import request_id_var
 
 # Only operational fields are retained. Names/emails/passwords/free text are omitted.
 SAFE_FIELDS = {
+    "week_pattern",
+    "first_week",
     "group_daily_max",
     "teacher_daily_max",
     "max_gap",
@@ -107,6 +109,12 @@ def record_audit(db, actor, action, resource, entity_id=None, before=None, after
         for key in sorted(SAFE_FIELDS & (before.keys() | after.keys()))
         if before.get(key) != after.get(key)
     }
+    if resource == "academic_calendar":
+        # These lists contain only validated dates and public holiday labels.
+        # Keep complete edits even above the general 100-item audit limit.
+        for key in ("holidays", "exam_weeks"):
+            if before.get(key) != after.get(key):
+                changes[key] = {"before": before.get(key), "after": after.get(key)}
     actor_id = actor if isinstance(actor, int) else getattr(actor, "id", None)
     db.add(
         AuditEvent(

@@ -123,6 +123,24 @@ def series_weeks(count: int, weeks: list[int]):
     return series
 
 
+def occurrence_series(occurrences, weeks, term):
+    """Bind ordinals to weeks before giving odd and even runs their own slots."""
+    offset = 0
+    for alternatives in series_weeks(len(occurrences), weeks):
+        members = occurrences[offset:offset + len(alternatives[0])]
+        offset += len(members)
+        # A short series with a choice of parity must keep that choice intact.
+        if term.get("week_pattern") != "alternating" or len(alternatives) > 1:
+            yield members, alternatives
+            continue
+        for parity in (0, 1):
+            pairs = [(member, week) for member, week in zip(members, alternatives[0], strict=True)
+                     if week % 2 == parity]
+            if pairs:
+                group, sequence = zip(*pairs, strict=True)
+                yield group, [sequence]
+
+
 def candidate_rooms(component, rooms, context, limit, demand=None, lessons=0):
     """Statically suitable rooms (in catalog order), the unsuitable ones, and whether
     the suitable list was cut to `limit` rooms.
@@ -301,9 +319,8 @@ def candidates_for(snapshot, room_limit=None, components=None, unlimited=frozens
                 )
             )
 
-        offset = 0
-        for series_index, alternatives in enumerate(
-            series_weeks(len(occurrences), weeks)
+        for series_index, (members, alternatives) in enumerate(
+            occurrence_series(occurrences, weeks, term)
         ):
             # A pin or makeup has no recurring pattern and only affects its own date.
             series_patterns = []
@@ -318,8 +335,7 @@ def candidates_for(snapshot, room_limit=None, components=None, unlimited=frozens
                            for week in sequence]
                 used = frozenset().union(*present)
                 loose_by.append([intern(used - weekdays) for weekdays in present])
-            for index in range(len(alternatives[0])):
-                occurrence = occurrences[offset + index]
+            for index, occurrence in enumerate(members):
                 identifier = occurrence["id"]
                 found, rejected = [], Counter()
                 pinned = pins.get(identifier)
@@ -429,7 +445,6 @@ def candidates_for(snapshot, room_limit=None, components=None, unlimited=frozens
                     for identifier, _ in series_patterns:
                         reasons[identifier].insert(0, {"code": "room_pattern_unsatisfiable",
                                                       "series": f"{component['id']}:{series_index}"})
-            offset += len(alternatives[0])
     return by_occurrence, reasons, weights, capped
 
 

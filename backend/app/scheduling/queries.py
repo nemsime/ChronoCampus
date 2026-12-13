@@ -402,10 +402,14 @@ def semester_template(request: Request, response: Response,
             configuration = assignments[0].get('configuration') or {}
             term_data = configuration.get('term') or record(term)
             config = dict(configuration.get('calendar') or record(db.get(m.CalendarConfig, term.calendar_id)))
-            config['periods'] = [record(p) for p in db.scalars(select(m.TeachingPeriod).where(m.TeachingPeriod.term_id == tid))]
+            config['periods'] = configuration.get('periods')
+            if config['periods'] is None:
+                config['periods'] = [record(p) for p in db.scalars(select(m.TeachingPeriod).where(m.TeachingPeriod.term_id == tid))]
             _, config['overrides'] = metadata(db, vid)
             config['disruptions'] = [record(d) for d in db.scalars(select(m.Disruption).where(m.Disruption.version_id == vid))]
-            holidays = [record(h) for h in db.scalars(select(m.Holiday).where(m.Holiday.term_id == tid))]
+            holidays = configuration.get('holiday_days')
+            if holidays is None:
+                holidays = [record(h) for h in db.scalars(select(m.Holiday).where(m.Holiday.term_id == tid))]
             clean = [{k: v for k, v in row.items() if k not in {'configuration', 'starts_on'}} for row in assignments]
             derived = derive_template(clean, term_data, holidays, config)
             for key in derived:

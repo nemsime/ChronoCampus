@@ -247,6 +247,18 @@ class Holiday(Base):
     name: Mapped[str] = mapped_column(Unicode(150))
 
 
+class ExamWeek(Base):
+    __tablename__ = "ExamWeek"
+    __table_args__ = (
+        CheckConstraint("ends_on >= starts_on", name="ck_exam_week_dates"),
+        UniqueConstraint("term_id", "starts_on", name="uq_exam_week_start"),
+    )
+    id: Mapped[int] = mapped_column(primary_key=True)
+    term_id: Mapped[int] = mapped_column(ForeignKey("AcademicTerm.id"))
+    starts_on: Mapped[date] = mapped_column(Date)
+    ends_on: Mapped[date] = mapped_column(Date)
+
+
 class ExtraPermission(Base):
     __tablename__ = "ExtraLessonPermission"
     id: Mapped[int] = mapped_column(primary_key=True)
