@@ -56,7 +56,6 @@ class GroupingConfig:
     def audit_values(self) -> dict:
         values = self.data()
         values.pop("customized")
-        values["course_sizes"] = json.dumps(values["course_sizes"], sort_keys=True)
         return values
 
 
@@ -75,7 +74,7 @@ def _course_sizes(value: object) -> dict[int, int] | None:
         return None
     sizes = {}
     for key, size in value.items():
-        if not (isinstance(key, str) and key.isdigit() and _valid_size(size)):
+        if not (isinstance(key, str) and key.isdecimal() and _valid_size(size)):
             return None
         sizes[int(key)] = size
     return sizes

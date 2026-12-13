@@ -271,7 +271,16 @@ def test_staff_move_students_directly_and_see_the_board(context, database):
     transfer = database.scalar(
         select(StudentTransfer).where(StudentTransfer.account_id == mover.id)
     )
-    assert transfer.status == "rejected"
+    # The move fulfils the request for this very subgroup.
+    assert transfer.status == "approved"
+    moves = select(AuditEvent).where(AuditEvent.action == "student_group.moved")
+    assert len(database.scalars(moves).all()) == 1
+    same = client.post(
+        f"/api/student-roster/students/{mover.id}/subgroup",
+        json={"small_group_id": second.id},
+    )
+    assert same.status_code == 200, same.text
+    assert len(database.scalars(moves).all()) == 1
     roster_row = database.scalar(
         select(StudentRoster).where(StudentRoster.email == mover.email)
     )
@@ -383,3 +392,57 @@ def test_catalog_keeps_subgroups_with_students(context, database):
         client.delete(f"/api/admin/catalog/subgroups/{empty.json()['id']}").status_code
         == 204
     )
+
+
+def test_auto_import_keeps_manual_placements(context, database):
+    client, term_id, (course_id, _) = context
+    login(client, "admin")
+    _save(client, grouping_mode="manual", subgroup_max_size=3)
+    client.post(
+        "/api/student-roster/import",
+        json={
+            "term_id": term_id,
+            "csv": CSV_HEADER + "C1,Adams,Alex,,adams@example.invalid\n"
+            "C1,Brown,Alex,,brown@example.invalid\n",
+        },
+    )
+    adams = _student(database, "adams", course_id, "Adams")
+    first = SmallGroup(course_group_id=course_id, label="First", capacity=3)
+    second = SmallGroup(course_group_id=course_id, label="Second", capacity=3)
+    database.add_all([first, second])
+    database.commit()
+    # Alphabetically Adams belongs in the first subgroup; staff chose the second.
+    placed = client.post(
+        f"/api/student-roster/enrollments/{adams.id}",
+        json={"small_group_id": second.id},
+    )
+    assert placed.status_code == 200, placed.text
+
+    _save(client, grouping_mode="auto", subgroup_max_size=3)
+    result = client.post(
+        "/api/student-roster/import",
+        json={"term_id": term_id, "csv": CSV_HEADER + "C1,Clark,Alex,,\n"},
+    )
+    assert result.json() == {"imported": 1, "errors": [], "warnings": []}
+    database.refresh(adams)
+    assert adams.small_group_id == second.id
+    rows = {
+        row.surname: row.small_group_id
+        for row in database.scalars(select(StudentRoster))
+    }
+    assert rows == {"Adams": second.id, "Brown": first.id, "Clark": first.id}
+
+
+def test_catalog_refuses_deleting_referenced_subgroup(context, database):
+    from app.db.models import LabGroup
+
+    client, _, (course_id, _) = context
+    group = SmallGroup(course_group_id=course_id, label="Labs", capacity=3)
+    database.add(group)
+    database.flush()
+    database.add(LabGroup(small_group_id=group.id, label="Lab", capacity=3))
+    database.commit()
+    login(client, "admin")
+    removed = client.delete(f"/api/admin/catalog/subgroups/{group.id}")
+    assert removed.status_code == 409
+    assert removed.json()["detail"] == "subgroup_in_use"

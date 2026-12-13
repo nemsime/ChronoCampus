@@ -47,7 +47,11 @@ SubgroupSize = Annotated[int, Field(ge=1, le=MAX_SUBGROUP_SIZE)]
 class GroupingSettingsInput(RosterInput):
     grouping_mode: GroupingMode
     subgroup_max_size: SubgroupSize
-    course_sizes: dict[PositiveInt, SubgroupSize] = Field(default={}, max_length=1000)
+    course_sizes: dict[PositiveInt, SubgroupSize] = Field(
+        # Stored as one JSON value in an NVARCHAR(4000) column.
+        default={},
+        max_length=200,
+    )
     transfers_enabled: bool = True
     transfers_need_approval: bool = True
 
@@ -397,6 +401,7 @@ def move_student(
     lock_revision(db, changed=False)
     db.refresh(actor)
     _staff(actor)
+    previous = db.scalar(select(Account.small_group_id).where(Account.id == account_id))
     student = roster.move_student(
         db,
         actor,
@@ -404,6 +409,7 @@ def move_student(
         body.small_group_id,
         grouping_config(db, settings).size_for,
     )
-    record_audit(db, actor, "student_group.moved", "users", account_id)
+    if student.small_group_id != previous:
+        record_audit(db, actor, "student_group.moved", "users", account_id)
     db.commit()
     return {"id": student.id, "small_group_id": student.small_group_id}

@@ -66,6 +66,17 @@ def serialize(row, db):
     return result
 
 
+def subgroup_referenced(db, identifier):
+    """True when any table (timetable, labs, accounts, transfers) points at it."""
+    return any(
+        db.scalar(select(foreign.parent).where(foreign.parent == identifier).limit(1))
+        is not None
+        for table in m.Base.metadata.tables.values()
+        for foreign in table.foreign_keys
+        if foreign.target_fullname == "SmallGroup.id"
+    )
+
+
 def require_record(db, model, identifier):
     row = db.get(model, identifier) if identifier is not None else None
     if row is None:
@@ -406,6 +417,8 @@ def delete_record(resource: str, identifier: int, db: Session = Depends(get_db),
     row = require_record(db, model, identifier)
     if resource == "subgroups" and subgroup_occupancy(db, row):
         raise HTTPException(409, "subgroup_has_students")
+    if resource == "subgroups" and subgroup_referenced(db, identifier):
+        raise HTTPException(409, "subgroup_in_use")
     if resource == "equipment" and any(
         identifier in equipment_ids
         for equipment_ids in db.scalars(select(m.Workload.equipment_ids))

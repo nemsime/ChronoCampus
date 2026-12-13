@@ -242,6 +242,17 @@ def _plan_groups(
     if manual:
         # Students wait without a subgroup until staff assign them by hand.
         return [(None, incoming)], None
+
+    def new_group() -> SmallGroup:
+        nonlocal label_number
+        while f"p{label_number}" in labels:
+            label_number += 1
+        group = SmallGroup(
+            course_group_id=course.id, label=f"P{label_number}", capacity=size
+        )
+        label_number += 1
+        return group
+
     # Preserve existing subgroup IDs and capacities referenced by scheduling and accounts.
     distribution = distribute_students([*existing, *incoming], size)
     if existing:
@@ -260,17 +271,31 @@ def _plan_groups(
             if len(students) + additional[group.id] > min(group.capacity, size):
                 return [], "roster_capacity_conflict"
         else:
-            while f"p{label_number}" in labels:
-                label_number += 1
-            group = SmallGroup(
-                course_group_id=course.id, label=f"P{label_number}", capacity=size
-            )
-            label_number += 1
+            group = new_group()
         if any(
             row.id in claimed and row.small_group_id != group.id for row in students
         ):
-            return [], "roster_import_locked"
+            # Staff placements (manual mode or transfers) must not be undone.
+            return _keep_placed(groups, size, existing, incoming, additional, new_group)
         steps.append((group, students))
+    return steps, None
+
+
+def _keep_placed(groups, size, existing, incoming, additional, new_group):
+    """Leave placed students where they are and fill free seats alphabetically."""
+    placed = Counter(
+        row.small_group_id for row in existing if row.small_group_id is not None
+    )
+    waiting = [row for row in existing if row.small_group_id is None] + incoming
+    waiting = distribute_students(waiting, len(waiting))[0] if waiting else []
+    steps = []
+    for group in groups:
+        free = min(group.capacity, size) - placed[group.id] - additional[group.id]
+        if free > 0 and waiting:
+            steps.append((group, waiting[:free]))
+            waiting = waiting[free:]
+    for students in distribute_students(waiting, size):
+        steps.append((new_group(), students))
     return steps, None
 
 
@@ -695,8 +720,10 @@ def move_student(
             StudentTransfer.status == "pending",
         )
     ):
-        # The placement supersedes whatever the student asked for.
-        transfer.status = "rejected"
+        # The placement fulfils a request for this subgroup and supersedes others.
+        transfer.status = (
+            "approved" if transfer.target_group_id == target.id else "rejected"
+        )
         transfer.decided_at = now
         transfer.decided_by = actor.id
     return student

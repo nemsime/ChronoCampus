@@ -171,6 +171,10 @@ function GroupingSettingsPanel({ settings, intakes, editable, busy, save }: {
   if (!editable) return <section className="panel">
     <h2>{t("groupingSettings")}</h2>
     <p>{t("groupingMode")}: <strong>{t("groupingMode_" + settings.grouping_mode)}</strong> · {t("groupingMaxSize")}: <strong>{settings.subgroup_max_size}</strong></p>
+    {intakes.some(intake => settings.course_sizes[String(intake.id)]) && <p>{t("groupingCourseSizes")}: {intakes
+      .filter(intake => settings.course_sizes[String(intake.id)])
+      .map(intake => intake.group_code + " " + settings.course_sizes[String(intake.id)])
+      .join(" · ")}</p>}
     <p>{t("groupingTransfersEnabled")}: <strong>{yesNo(settings.transfers_enabled)}</strong> · {t("groupingTransfersApproval")}: <strong>{yesNo(settings.transfers_need_approval)}</strong></p>
   </section>;
   return <section className="panel">
@@ -198,6 +202,7 @@ function GroupingSettingsPanel({ settings, intakes, editable, busy, save }: {
           <option value="manual">{t("groupingMode_manual")}</option>
         </select>
       </label>
+      <p>{t("groupingManualWaiting")}</p>
       <label>{t("groupingMaxSize")}
         <input name="subgroup_max_size" type="number" min={1} max={500} required defaultValue={settings.subgroup_max_size} disabled={busy} />
       </label>
@@ -217,9 +222,10 @@ function GroupingSettingsPanel({ settings, intakes, editable, busy, save }: {
   </section>;
 }
 
-function SubgroupBoard({ intakes, admin, busy, run, changed }: {
+function SubgroupBoard({ intakes, admin, busy, run, changed, refreshSignal }: {
   intakes: RosterOptions["groups"];
   admin: boolean;
+  refreshSignal: number;
   busy: boolean;
   run: (action: () => Promise<void>) => Promise<unknown> | void;
   changed: () => void;
@@ -228,8 +234,8 @@ function SubgroupBoard({ intakes, admin, busy, run, changed }: {
   const [intake, setIntake] = useState<number>();
   const [board, setBoard] = useState<Board>();
   const [failure, setFailure] = useState<unknown>(null);
-  const [revision, setRevision] = useState(0);
-  const reload = () => { setRevision(value => value + 1); changed(); };
+  // The page's refresh signal also covers approvals, imports and settings saved elsewhere.
+  const reload = changed;
 
   useEffect(() => {
     if (intake === undefined) return;
@@ -239,7 +245,7 @@ function SubgroupBoard({ intakes, admin, busy, run, changed }: {
       .then(data => { if (active) setBoard(data); })
       .catch(error => { if (active) setFailure(error); });
     return () => { active = false; };
-  }, [intake, revision]);
+  }, [intake, refreshSignal]);
 
   function move(student: number, subgroup: number) {
     void run(async () => {
@@ -269,6 +275,9 @@ function SubgroupBoard({ intakes, admin, busy, run, changed }: {
   }
 
   const label = (id: number | null) => board?.subgroups.find(group => group.id === id)?.label;
+  // Occupancy also counts roster seats held for students who have not registered yet.
+  const reserved = (group: Board["subgroups"][number]) =>
+    group.occupied - (board?.students.filter(student => student.small_group_id === group.id).length ?? 0);
   return <section className="panel">
     <h2>{t("groupingBoard")}</h2>
     <p>{t("groupingBoardHelp")}</p>
@@ -284,7 +293,8 @@ function SubgroupBoard({ intakes, admin, busy, run, changed }: {
       <h3>{t("groupingSubgroups")}</h3>
       {board.subgroups.length === 0 && <p>{t("rosterNoSubgroups")}</p>}
       <ul>{board.subgroups.map(group => <li key={group.id}>
-        <p><strong>{group.label}</strong> · {t("groupingOccupied")}: {group.occupied} / {group.limit}</p>
+        <p><strong>{group.label}</strong> · {t("groupingOccupied")}: {group.occupied} / {group.limit}
+          {reserved(group) > 0 && <> ({t("groupingReserved")}: {reserved(group)})</>}</p>
         {admin && <form className="inline" aria-busy={busy} onSubmit={event => saveSubgroup(event, group.id)}>
           <label>{t("groupingLabel")}<input name="label" required maxLength={50} defaultValue={group.label} disabled={busy} /></label>
           <label>{t("groupingCapacity")}<input name="capacity" type="number" min={1} max={2000} required defaultValue={group.capacity} disabled={busy} /></label>
@@ -412,7 +422,7 @@ export function StudentRoster({ role }: { role: "admin" | "dean" }) {
     {!options && !failure && <LoadingState />}
     {options?.enabled && <>
       <GroupingSettingsPanel key={JSON.stringify(options.grouping)} settings={options.grouping} intakes={options.groups} editable={!dean} busy={busy} save={saveSettings} />
-      <SubgroupBoard intakes={options.groups} admin={!dean} busy={busy} run={run} changed={refresh} />
+      <SubgroupBoard intakes={options.groups} admin={!dean} busy={busy} run={run} changed={refresh} refreshSignal={revision} />
       <section className="panel">
         <h2>{t("rosterImport")}</h2>
         <p>{t("rosterCsvHelp")}</p>
