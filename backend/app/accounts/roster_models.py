@@ -24,7 +24,7 @@ class StudentRoster(Base):
     id: Mapped[int] = mapped_column(primary_key=True)
     term_id: Mapped[int] = mapped_column(ForeignKey("AcademicTerm.id"))
     course_group_id: Mapped[int] = mapped_column(ForeignKey("CourseGroup.id"))
-    small_group_id: Mapped[int] = mapped_column(ForeignKey("SmallGroup.id"))
+    small_group_id: Mapped[int | None] = mapped_column(ForeignKey("SmallGroup.id"))
     surname: Mapped[str] = mapped_column(Unicode(100))
     given_name: Mapped[str] = mapped_column(Unicode(100))
     patronymic: Mapped[str | None] = mapped_column(Unicode(100))
