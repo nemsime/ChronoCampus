@@ -300,7 +300,12 @@ def apply_result(engine, claim, result):
             _terminal(db, claim, run, "stale", error_code="stale_inputs", result=result)
         else:
             # Independently validate the CPU result before any assignment writes.
-            report = validate(run.snapshot, result["assignments"])
+            if result["status"] == "INVALID_PINS":
+                # Nothing is written: validate the pins alone, so the run names the
+                # placement or timetable rule they break.
+                report = validate(run.snapshot, run.snapshot["pins"])
+            else:
+                report = validate(run.snapshot, result["assignments"])
             result = {**result, "report": report}
             if result["status"] in {"INVALID_PINS", "MODEL_INVALID"} or any(
                 issue["code"] != "configuration_unconfirmed"

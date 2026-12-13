@@ -391,3 +391,317 @@ def test_manual_move_cannot_break_a_must_rule(admin_client, request):
     assert any(
         i["code"] == "rule_group_daily_max" for i in response.json()["detail"]["issues"]
     )
+
+
+def busy_elsewhere(count):
+    """`count` published lessons of teacher 1 in another cohort on the Monday."""
+    return [
+        {
+            "teacher_id": 1,
+            "day": "2026-09-07",
+            "slot": 5 + index,
+            "starts_at": "16:00",
+            "ends_at": "17:20",
+            "room_id": None,
+            "cancelled": False,
+            "course_group_id": 99,
+            "small_group_id": None,
+            "lab_group_id": None,
+        }
+        for index in range(count)
+    ]
+
+
+def test_external_lessons_over_a_must_teacher_limit_keep_the_model_solvable():
+    rules = {"teacher_daily_max": {"limit": 1, "priority": "must"}}
+    snapshot = one_day_snapshot([1, 2], rules)
+    snapshot["external"] = busy_elsewhere(2)
+    result = generate(snapshot, "cp_sat", seconds=3)
+    assert result["status"] != "HEURISTIC_FALLBACK", result["phases"]
+    assert [a["occurrence_id"] for a in result["assignments"]] == [2]
+
+
+def test_external_lessons_over_a_try_teacher_limit_cost_only_own_lessons():
+    rules = {"teacher_daily_max": {"limit": 1, "priority": "try"}}
+    snapshot = one_day_snapshot([1, 2], rules)
+    snapshot["external"] = busy_elsewhere(2)
+    result = generate(snapshot, "cp_sat", seconds=3)
+    assert result["report"]["complete"], result
+    assert result["metrics"]["rule_penalty"] == 1
+    assert all(p["status"] in {"OPTIMAL", "FEASIBLE"} for p in result["phases"]), (
+        result["phases"]
+    )
+
+
+def test_pins_with_a_too_long_gap_are_reported():
+    snapshot = gap_snapshot({"max_gap": {"limit": 0, "priority": "must"}})
+    snapshot["pins"] = [
+        {
+            "occurrence_id": 1,
+            "day": "2026-09-07",
+            "slot": 1,
+            "starts_at": "09:30",
+            "ends_at": "10:50",
+            "room_id": 1,
+            "cancelled": False,
+            "pinned": True,
+        },
+        {
+            "occurrence_id": 2,
+            "day": "2026-09-07",
+            "slot": 4,
+            "starts_at": "14:20",
+            "ends_at": "15:40",
+            "room_id": 1,
+            "cancelled": False,
+            "pinned": True,
+        },
+    ]
+    result = generate(snapshot, "cp_sat", seconds=3)
+    assert result["status"] == "INVALID_PINS"
+    assert "rule_max_gap" in {i["code"] for i in result["report"]["issues"]}
+
+
+def test_max_gap_issue_counts_the_too_long_gaps():
+    snapshot = one_day_snapshot([1, 2], {"max_gap": {"limit": 0, "priority": "must"}})
+    times = {1: ("09:30", "10:50"), 4: ("14:20", "15:40")}
+    lessons = [
+        {
+            "occurrence_id": index,
+            "day": "2026-09-07",
+            "slot": slot,
+            "starts_at": times[slot][0],
+            "ends_at": times[slot][1],
+            "room_id": 1,
+            "cancelled": False,
+        }
+        for index, slot in enumerate((1, 4), start=1)
+    ]
+    issues = [
+        i for i in validate(snapshot, lessons)["issues"] if i["code"] == "rule_max_gap"
+    ]
+    assert [(i["actual"], i["longest"]) for i in issues] == [(1, 2)]
+
+
+def test_a_move_that_widens_a_gap_is_worse():
+    from app.scheduling.moves import _worse
+
+    before = {"code": "rule_max_gap", "actual": 1, "longest": 2}
+    assert _worse({**before, "longest": 4}, before)
+    assert _worse({**before, "actual": 2}, before)
+    assert not _worse({**before, "longest": 1}, before)
+
+
+@pytest.mark.parametrize("algorithm", ALGORITHMS)
+def test_pins_with_a_gap_other_lessons_can_fill_are_accepted(algorithm):
+    snapshot = one_day_snapshot(
+        [1, 2, 3, 4], {"max_gap": {"limit": 0, "priority": "must"}}
+    )
+    snapshot["pins"] = [
+        {
+            "occurrence_id": occurrence,
+            "day": "2026-09-07",
+            "slot": slot,
+            "starts_at": start,
+            "ends_at": end,
+            "room_id": 1,
+            "cancelled": False,
+            "pinned": True,
+        }
+        for occurrence, slot, start, end in (
+            (1, 1, "09:30", "10:50"),
+            (2, 4, "14:20", "15:40"),
+        )
+    ]
+    result = generate(snapshot, algorithm, seconds=3)
+    assert result["status"] != "INVALID_PINS", result
+    assert result["report"]["complete"], result
+    assert not [i for i in result["report"]["issues"] if i["code"].startswith("rule_")]
+
+
+def subgroup_snapshot(rules=None):
+    """Lecture (teacher 1) for the whole group, then one lesson for each of two
+    subgroups (teachers 2 and 3); the group has no students outside them."""
+    snapshot = one_day_snapshot([1, 2, 3], rules)
+    snapshot["subgroups"] = [
+        {"id": 11, "course_group_id": 1, "capacity": 10},
+        {"id": 12, "course_group_id": 1, "capacity": 10},
+    ]
+    snapshot["workloads"][1]["small_group_id"] = 11
+    snapshot["workloads"][2]["small_group_id"] = 12
+    return snapshot
+
+
+def lesson(occurrence, slot):
+    times = {
+        1: ("09:30", "10:50"),
+        2: ("11:00", "12:20"),
+        3: ("12:50", "14:10"),
+        4: ("14:20", "15:40"),
+    }
+    return {
+        "occurrence_id": occurrence,
+        "day": "2026-09-07",
+        "slot": slot,
+        "starts_at": times[slot][0],
+        "ends_at": times[slot][1],
+        "room_id": 1,
+        "cancelled": False,
+    }
+
+
+def test_validator_checks_each_subgroup_day():
+    snapshot = subgroup_snapshot({"max_gap": {"limit": 1, "priority": "must"}})
+    # The group as a whole is taught in 1, 2, 4, but subgroup 12 waits from 1 to 4.
+    issues = [
+        i
+        for i in validate(snapshot, [lesson(1, 1), lesson(2, 2), lesson(3, 4)])[
+            "issues"
+        ]
+        if i["code"].startswith("rule_")
+    ]
+    assert [(i["code"], i["audience"], i["course_group_id"]) for i in issues] == [
+        ("rule_max_gap", "student:small:12:rest", 1)
+    ]
+
+
+@pytest.mark.parametrize("algorithm", ALGORITHMS)
+def test_generation_keeps_each_subgroup_inside_the_gap_rule(algorithm):
+    snapshot = subgroup_snapshot({"max_gap": {"limit": 1, "priority": "must"}})
+    # The lecture can only be in period 1 and subgroup 12's lesson only in period 4.
+    snapshot["availability"] = [
+        unavailable(1, "11:00", "15:40"),
+        unavailable(3, "09:30", "14:10"),
+    ]
+    result = generate(snapshot, algorithm, seconds=3)
+    assert len(result["assignments"]) == 2
+    assert not [i for i in result["report"]["issues"] if i["code"].startswith("rule_")]
+
+
+def pins_at(*placements):
+    return [
+        {**lesson(occurrence, slot), "pinned": True} for occurrence, slot in placements
+    ]
+
+
+def test_pins_with_a_gap_that_needs_more_lessons_than_exist_are_reported():
+    # Closing 1..4 with no gap needs lessons in 2 and 3, but only one lesson is left.
+    snapshot = one_day_snapshot(
+        [1, 2, 3], {"max_gap": {"limit": 0, "priority": "must"}}
+    )
+    snapshot["pins"] = pins_at((1, 1), (2, 4))
+    result = generate(snapshot, "cp_sat", seconds=3)
+    assert result["status"] == "INVALID_PINS"
+
+
+def test_pins_with_a_gap_the_daily_limit_forbids_closing_are_reported():
+    rules = {
+        "max_gap": {"limit": 0, "priority": "must"},
+        "group_daily_max": {"limit": 3, "priority": "must"},
+    }
+    snapshot = one_day_snapshot([1, 2, 3, 4], rules)
+    snapshot["pins"] = pins_at((1, 1), (2, 4))
+    result = generate(snapshot, "cp_sat", seconds=3)
+    assert result["status"] == "INVALID_PINS"
+
+
+def test_local_search_notices_a_gap_it_opens():
+    from types import SimpleNamespace
+
+    from app.scheduling.timetable_rules import RuleLimits
+
+    rules = {"max_gap": {"limit": 0, "priority": "must"}}
+    limits = RuleLimits(one_day_snapshot([1, 2, 3], rules), rules)
+    lessons = [
+        SimpleNamespace(
+            occurrence_id=i, component_id=i, day="2026-09-07", slot=i, cancelled=False
+        )
+        for i in (1, 2, 3)
+    ]
+    slots, teachers = limits.state()
+    for item in lessons:
+        limits.add(item, slots, teachers)
+    before = {}
+    limits.remember_gaps([lessons[1]], slots, before)
+    limits.add(lessons[1], slots, teachers, sign=-1)
+    assert limits.gaps_grew(slots, before)
+    limits.add(lessons[1], slots, teachers)
+    assert not limits.gaps_grew(slots, before)
+
+
+def test_greedy_local_search_keeps_a_must_gap_rule():
+    snapshot = sample_snapshot()
+    snapshot["rules"] = {"max_gap": {"limit": 0, "priority": "must"}}
+    result = generate(snapshot, "greedy_local", seconds=3)
+    assert result["assignments"]
+    assert not [i for i in result["report"]["issues"] if i["code"].startswith("rule_")]
+
+
+def test_pins_that_only_fail_together_are_reported_by_cp_sat():
+    # Subgroup 11 is pinned to 1 and 3, subgroup 12 to 2 and 4. Each gap alone could
+    # be closed by the whole-group lecture, but it clashes with a pin in both slots.
+    snapshot = one_day_snapshot(
+        [1, 2, 2, 3, 3], {"max_gap": {"limit": 0, "priority": "must"}}
+    )
+    snapshot["subgroups"] = [
+        {"id": 11, "course_group_id": 1, "capacity": 10},
+        {"id": 12, "course_group_id": 1, "capacity": 10},
+    ]
+    for index, small in ((1, 11), (2, 11), (3, 12), (4, 12)):
+        snapshot["workloads"][index]["small_group_id"] = small
+    snapshot["pins"] = pins_at((2, 1), (3, 3), (4, 2), (5, 4))
+    result = generate(snapshot, "cp_sat", seconds=5)
+    assert result["status"] == "INVALID_PINS", result["status"]
+    assert result["assignments"] == []
+
+
+def test_a_complete_incumbent_that_breaks_a_rule_is_not_trusted():
+    import time
+
+    from app.scheduling.solver import candidates_for, constraint_search
+
+    # Period 1 and period 4 only: a complete timetable must leave a gap.
+    snapshot = gap_snapshot({"max_gap": {"limit": 0, "priority": "must"}})
+    snapshot["pins"] = pins_at((1, 1))
+    pools, _, weights, _ = candidates_for(snapshot)
+    incumbent = [pools[1][0], next(c for c in pools[2] if c.slot == 4)]
+    selected, status, _ = constraint_search(
+        pools, snapshot, weights, 1, time.monotonic() + 5, incumbent=incumbent
+    )
+    # The pin can hold on its own, so this is a partial timetable, not invalid pins.
+    assert status not in {"INVALID_PINS", "HEURISTIC_FALLBACK"}, status
+    assert [c.occurrence_id for c in selected] == [1]
+
+
+def test_generation_run_names_the_rule_the_pins_break(admin_client, request):
+    from test_workflow import detail, draft
+    from test_workflow import generate as run_generation
+
+    world = request.getfixturevalue("campus")
+    client = admin_client
+    version = draft(client, world)
+    assert run_generation(client, version, world)["status"] == "complete"
+    first, second = detail(client, version)["assignments"][:2]
+    # Pin two lessons on one day, then allow only one lesson a day.
+    for item, slot in ((first, first["slot"]), (second, first["slot"] % 4 + 1)):
+        response = client.put(
+            f"/api/admin/schedule/versions/{version['id']}/assignments/{item['occurrence_id']}",
+            json={
+                "revision": detail(client, version)["version"]["revision"],
+                "day": first["day"],
+                "slot": slot,
+                "room_id": item["room_id"],
+                "pinned": True,
+            },
+        )
+        assert response.status_code == 200, response.text
+    rules = {
+        **RULES,
+        "group_daily_max": {"limit": 1, "priority": "must"},
+        "max_gap": None,
+    }
+    assert client.put("/api/admin/timetable-rules", json=rules).status_code == 200
+    run = run_generation(client, detail(client, version)["version"], world)
+    assert run["status"] == "rejected", run
+    codes = {issue["code"] for issue in run["result"]["report"]["issues"]}
+    assert "rule_group_daily_max" in codes, run["result"]["report"]

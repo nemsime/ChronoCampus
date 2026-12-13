@@ -23,7 +23,12 @@ from app.calendar.rules import (
     week_index,
     window_count,
 )
-from app.scheduling.timetable_rules import rule_costs, rule_limits, teacher_base
+from app.scheduling.timetable_rules import (
+    rule_audiences,
+    rule_costs,
+    rule_limits,
+    teacher_base,
+)
 from app.scheduling.validation import (
     occupancy_errors,
     placement_errors,
@@ -487,9 +492,19 @@ def metrics(selected, weights, snapshot):
     rule_penalty = 0
     if soft_rules:
         base = teacher_base(snapshot)
-        teacher_days = {key: len(slots) + base.get(key, 0)
+        # As in rule_terms: fixed lessons count only up to the limit, so only this
+        # timetable's own lessons can add to the penalty.
+        cap = (soft_rules.get("teacher_daily_max") or {}).get("limit", 0)
+        teacher_days = {key: len(slots) + min(base.get(key, 0), cap)
                         for key, slots in occupied.items() if key[0].startswith("teacher:")}
-        rule_penalty = sum(rule_costs(soft_rules, cohort_slots, teacher_days).values())
+        audience_days = defaultdict(set)
+        if "group_daily_max" in soft_rules or "max_gap" in soft_rules:
+            audiences = rule_audiences(snapshot)
+            for candidate in selected:
+                if not candidate.cancelled:
+                    for audience in audiences.get(candidate.component_id, ()):
+                        audience_days[audience, candidate.day].add(candidate.slot)
+        rule_penalty = sum(rule_costs(soft_rules, audience_days, teacher_days).values())
     soft_cost = (
         quality.get("teacher_gaps", 1) * teacher_gaps
         + quality.get("preferences", 1) * preference
@@ -525,9 +540,12 @@ def teacher_load(items, snapshot):
     return load
 
 
-def rule_terms(model, by_day, snapshot):
+def rule_terms(model, by_day, snapshot, options):
     """Add the timetable rules to the model: hard constraints for "must" rules and
-    the penalty terms (excess lessons, too-long gaps) for "try" rules."""
+    the penalty terms (excess lessons, too-long gaps) for "try" rules.
+
+    The group rules count each student audience (see rule_audiences) on its own, so a
+    subgroup's day is limited, not just the union of the course group's lessons."""
     rules = snapshot.get("rules") or {}
     base = teacher_base(snapshot)
     penalties = []
@@ -540,8 +558,22 @@ def rule_terms(model, by_day, snapshot):
             model.add_max_equality(over, [0, count - rule["limit"]])
             penalties.append(over)
 
-    for (resource, day), slots in by_day.items():
-        if resource.startswith("cohort:"):
+    if rules.get("group_daily_max") or rules.get("max_gap"):
+        audiences = rule_audiences(snapshot)
+        cells = defaultdict(list)
+        for candidate, variable in options:
+            if not candidate.cancelled:
+                for audience in audiences.get(candidate.component_id, ()):
+                    cells[audience, candidate.day, candidate.slot].append(variable)
+        audience_days = defaultdict(dict)
+        for (audience, day, slot), variables in cells.items():
+            # A student leaf already has an occupancy flag over the same lessons.
+            flag = by_day.get((audience, day), {}).get(slot)
+            if flag is None:
+                flag = model.new_bool_var("audience_slot")
+                model.add_max_equality(flag, variables)
+            audience_days[audience, day][slot] = flag
+        for slots in audience_days.values():
             rule = rules.get("group_daily_max")
             if rule:
                 limit(sum(slots.values()), rule, len(slots))
@@ -560,11 +592,15 @@ def rule_terms(model, by_day, snapshot):
                         gap = model.new_bool_var("rule_gap")
                         model.add(gap >= slots[first] + slots[last] - 1 - between)
                         penalties.append(gap)
-        elif resource.startswith("teacher:"):
-            rule = rules.get("teacher_daily_max")
-            if rule:
-                fixed = base.get((resource, day), 0)
-                limit(sum(slots.values()) + fixed, rule, len(slots) + fixed)
+    rule = rules.get("teacher_daily_max")
+    if rule:
+        for (resource, day), slots in by_day.items():
+            if resource.startswith("teacher:"):
+                # Lessons fixed elsewhere use up the limit first. Only this search's own
+                # lessons are bounded or penalised, so fixed lessons above the limit
+                # neither make the model infeasible nor add a constant to the cost.
+                room = max(0, rule["limit"] - base.get((resource, day), 0))
+                limit(sum(slots.values()), {**rule, "limit": room}, len(slots))
     return penalties
 
 
@@ -594,7 +630,7 @@ class Occupancy:
     def __init__(self, items=(), limits=None):
         self.limits = limits
         if limits is not None:
-            self.cohort_slots, self.teacher_counts = limits.state()
+            self.audience_slots, self.teacher_counts = limits.state()
         self.by_occurrence = {}
         self.cells = defaultdict(list)
         self.series = defaultdict(Counter)
@@ -626,7 +662,7 @@ class Occupancy:
                for resource in candidate.resources):
             return False
         return self.limits is None or self.limits.fits(
-            candidate, self.cohort_slots, self.teacher_counts)
+            candidate, self.audience_slots, self.teacher_counts)
 
     def fits_without(self, candidate, removed):
         """fits() as if the candidates in `removed` (id -> candidate) were not chosen."""
@@ -659,7 +695,7 @@ class Occupancy:
 
     def add(self, candidate):
         if self.limits is not None:
-            self.limits.add(candidate, self.cohort_slots, self.teacher_counts)
+            self.limits.add(candidate, self.audience_slots, self.teacher_counts)
         self.by_occurrence[candidate.occurrence_id] = candidate
         for resource in candidate.resources:
             self.cells[candidate.day, candidate.slot, resource].append(candidate)
@@ -674,7 +710,7 @@ class Occupancy:
 
     def remove(self, candidate):
         if self.limits is not None:
-            self.limits.add(candidate, self.cohort_slots, self.teacher_counts, sign=-1)
+            self.limits.add(candidate, self.audience_slots, self.teacher_counts, sign=-1)
         del self.by_occurrence[candidate.occurrence_id]
         for resource in candidate.resources:
             self.cells[candidate.day, candidate.slot, resource].remove(candidate)
@@ -756,6 +792,9 @@ def greedy_search(pools, snapshot, weights, seed, deadline, iterations=200, prog
         return (-len(items), hands_on_cost(items, keys), m["student_gaps"], m["daily_imbalance"], m["soft_cost"])
 
     best_score = score(selected) if iterations else None
+    limits = state.limits
+    # Taking a lesson out of a day can open a gap there that no later fits() sees.
+    watch_gaps = limits is not None and limits.gap_max is not None
     if progress:
         progress("improving", placed=len(selected), total=len(pools))
     if not order:
@@ -771,6 +810,9 @@ def greedy_search(pools, snapshot, weights, seed, deadline, iterations=200, prog
         option = randomizer.choice(pools[identifier])
         current = state.by_occurrence.get(identifier)
         removed = [current] if current is not None else []
+        gaps_before = {}
+        if watch_gaps:
+            limits.remember_gaps(removed, state.audience_slots, gaps_before)
         for item in removed:
             state.remove(item)
         conflicts = state.conflicts(option)
@@ -778,6 +820,9 @@ def greedy_search(pools, snapshot, weights, seed, deadline, iterations=200, prog
             for item in removed:
                 state.add(item)
             continue
+        if watch_gaps:
+            # Days `current` left are already noted with their count from before.
+            limits.remember_gaps(conflicts.values(), state.audience_slots, gaps_before)
         for item in conflicts.values():
             state.remove(item)
         removed += conflicts.values()
@@ -791,8 +836,9 @@ def greedy_search(pools, snapshot, weights, seed, deadline, iterations=200, prog
                     added.append(replacement)
         gone = {id(item) for item in removed}
         trial = [c for c in selected if id(c) not in gone] + added
-        value = score(trial)
-        if value < best_score:
+        broken = watch_gaps and limits.gaps_grew(state.audience_slots, gaps_before)
+        value = None if broken else score(trial)
+        if not broken and value < best_score:
             selected, best_score = trial, value
             if progress:
                 progress("improving", placed=len(selected), total=len(pools))
@@ -861,6 +907,7 @@ def neighbourhood_search(pools, snapshot, weights, seed, deadline, incumbent, li
     selected, best = list(incumbent), solution_score(incumbent, weights, snapshot, keys)
     phases, improved_any, solved_any = [], False, False
     queue = []
+    limits = rule_limits(snapshot)
     while True:
         remaining = deadline - time.monotonic()
         if remaining < 2:
@@ -883,7 +930,7 @@ def neighbourhood_search(pools, snapshot, weights, seed, deadline, incumbent, li
             total += size[group]
         freed = {i for group in chosen for i in by_group[group]}
         fixed = [c for c in selected if c.occurrence_id not in freed]
-        state = Occupancy(fixed, rule_limits(snapshot))
+        state = Occupancy(fixed, limits)
         sub_pools = {i: [c for c in pools[i] if state.fits(c)] for i in by_group_order(by_group, chosen)}
         sub_incumbent = [c for c in selected if c.occurrence_id in freed]
         chosen_set = set(chosen)
@@ -903,7 +950,10 @@ def neighbourhood_search(pools, snapshot, weights, seed, deadline, incumbent, li
             incumbent=sub_incumbent,
         )
         release_memory()
-        solved_any = solved_any or sub_status not in {"HEURISTIC_FALLBACK", "MODEL_INVALID"}
+        # A neighbourhood can be infeasible because of the lessons kept around it, so
+        # INVALID_PINS there only means this round found nothing.
+        solved_any = solved_any or sub_status not in {
+            "HEURISTIC_FALLBACK", "MODEL_INVALID", "INVALID_PINS"}
         trial = fixed + sub_selected
         value = solution_score(trial, weights, snapshot, keys)
         improved = value < best
@@ -934,6 +984,11 @@ def constraint_search(pools, snapshot, weights, seed, deadline, progress=None, i
     if progress:
         progress("building_model", placed=len(incumbent), total=len(pools))
     incumbent_set = set(incumbent)
+    # The bounds below take the incumbent as a valid timetable. Greedy can keep a gap
+    # that pins left open, which a "must" rule forbids: such an incumbent is only a hint.
+    hard_rules = rule_limits(snapshot)
+    trusted = hard_rules is None or not hard_rules.broken_by(incumbent)
+    complete = trusted and len(incumbent) == len(pools)
     model = cp_model.CpModel()
     options, occupancy, patterns = [], defaultdict(list), {}
     pe_days, pe_weeks = defaultdict(list), defaultdict(list)
@@ -948,7 +1003,7 @@ def constraint_search(pools, snapshot, weights, seed, deadline, progress=None, i
     loose_member = {identifier for identifier, pool in pools.items()
                     if any(c.loose for c in pool)}
     deviations = []
-    if len(incumbent) == len(pools) and snapshot.get("room_stability", True):
+    if complete and snapshot.get("room_stability", True):
         for identifier, pool in pools.items():
             if pool and pool[0].pattern is not None and identifier not in loose_member:
                 key = pool[0].series
@@ -1057,7 +1112,7 @@ def constraint_search(pools, snapshot, weights, seed, deadline, progress=None, i
             daily_counts[resource, week_index(snapshot["term"]["starts_on"], day)][
                 as_date(day).weekday()
             ] = count
-    rule_penalties = rule_terms(model, by_day, snapshot)
+    rule_penalties = rule_terms(model, by_day, snapshot, options)
     balances = []
     limit = max((c.slot for c, _ in options), default=1)
     for (resource, week), days in daily_counts.items():
@@ -1086,7 +1141,8 @@ def constraint_search(pools, snapshot, weights, seed, deadline, progress=None, i
         spread_penalties.append(penalty)
     spread = sum(spread_penalties)
     count = sum(variable for _, variable in options)
-    model.add(count >= len(incumbent))
+    if trusted:
+        model.add(count >= len(incumbent))
     lecture_order_cost = []
     if snapshot["calendar"].get("lecture_order") == "same_day":
         component_slots = defaultdict(list)
@@ -1155,7 +1211,7 @@ def constraint_search(pools, snapshot, weights, seed, deadline, progress=None, i
             status_name = "FEASIBLE"
         del warm  # release the native solver (and its model copy) before the next phase
         release_memory()
-    if len(incumbent) == len(pools):
+    if complete:
         # The one-choice upper bound proves full coverage without spending a solve on it.
         model.add(count == len(pools))
         if spread_penalties:
@@ -1214,7 +1270,16 @@ def constraint_search(pools, snapshot, weights, seed, deadline, progress=None, i
             {"objective": name, "status": status_name, "seconds": solver.wall_time}
         )
         if status not in {cp_model.OPTIMAL, cp_model.FEASIBLE}:
-            if index == 0 and incumbent and status != cp_model.MODEL_INVALID:
+            if (name == "coverage" and status == cp_model.INFEASIBLE
+                    and not (trusted and incumbent)
+                    and any(pool and pool[0].pinned for pool in pools.values())):
+                # With no bound from the incumbent, every lesson but a pin may stay
+                # unplaced in the coverage phase, so only the pins can make it infeasible
+                # (with the "must" timetable rules, say a pinned gap nothing can close):
+                # report them, do not hide it. A trusted incumbent already holds the
+                # pins, so infeasibility then says nothing about them.
+                status_name = "INVALID_PINS"
+            elif index == 0 and incumbent and status != cp_model.MODEL_INVALID:
                 status_name = "HEURISTIC_FALLBACK"
             break
         selected = [
@@ -1262,7 +1327,7 @@ def constraint_search(pools, snapshot, weights, seed, deadline, progress=None, i
             if variable.index not in hinted:
                 model.add_hint(variable, int(candidate in selected_set))
                 hinted.add(variable.index)
-    if selected and status_name not in {"MODEL_INVALID", "HEURISTIC_FALLBACK"}:
+    if selected and status_name not in {"MODEL_INVALID", "HEURISTIC_FALLBACK", "INVALID_PINS"}:
         proven = {p["objective"] for p in phases if p["status"] == "OPTIMAL"}
         status_name = (
             "OPTIMAL"
@@ -1329,8 +1394,9 @@ def _search(snapshot, algorithm, seed, seconds, progress, started,
             break
         pinned_state.add(pin)
     limits = rule_limits(snapshot)
-    if pins_compatible and limits is not None and limits.daily_excess(pins):
-        # Pins alone break a "must" daily limit: no timetable can satisfy both, and the
+    others = (c for pool in pools.values() for c in pool if not c.pinned)
+    if pins_compatible and limits is not None and limits.broken_by(pins, others):
+        # Pins alone break a "must" rule: no timetable can satisfy both, and the
         # report names the broken rule.
         return {
             "status": "INVALID_PINS",
@@ -1370,6 +1436,17 @@ def _search(snapshot, algorithm, seed, seconds, progress, started,
         selected, status, phases = constraint_search(
             pools, snapshot, weights, seed, deadline, progress=progress, incumbent=incumbent
         )
+        if status == "INVALID_PINS":
+            # The pins cannot all hold together with the hard rules; the report names
+            # what the pins alone already break.
+            return {
+                "status": "INVALID_PINS",
+                "assignments": [],
+                "diagnostics": reasons,
+                "report": validate(snapshot, [pin.assignment() for pin in pins]),
+                "phases": phases,
+                "elapsed_seconds": time.perf_counter() - started,
+            }
     else:
         selected, status, phases = greedy_search(
             pools, snapshot, weights, seed, deadline, progress=progress

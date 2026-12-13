@@ -43,7 +43,7 @@ def move_candidate(db, version, occurrence_id, body):
         before = _rule_issues(validate(snapshot, [record(a) for a in rows]))
         rule_blocking = [
             issue for key, issue in _rule_issues(report).items()
-            if key not in before or issue.get("actual", 0) > before[key].get("actual", 0)
+            if key not in before or _worse(issue, before[key])
         ]
     # Issues without an occurrence (pe_missing, teaching_week_count_mismatch,
     # configuration_unconfirmed, ...) come from the catalog, not from placements:
@@ -55,7 +55,12 @@ def move_candidate(db, version, occurrence_id, body):
 
 def _rule_issues(report):
     return {
-        (issue["code"], issue.get("course_group_id"), issue.get("teacher_id"), issue["day"]): issue
+        (issue["code"], issue.get("audience"), issue.get("teacher_id"), issue["day"]): issue
         for issue in report["issues"]
         if issue["code"].startswith("rule_")
     }
+
+
+def _worse(issue, before):
+    # More lessons, more too-long gaps or a longer gap each make a rule issue worse.
+    return any(issue.get(field, 0) > before.get(field, 0) for field in ("actual", "longest"))
