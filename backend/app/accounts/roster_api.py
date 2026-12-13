@@ -1,7 +1,14 @@
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel, ConfigDict, Field, PositiveInt, StringConstraints
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    PositiveInt,
+    StrictBool,
+    StringConstraints,
+)
 from sqlalchemy import false, select, true
 from sqlalchemy.orm import Session
 
@@ -11,7 +18,9 @@ from app.accounts.grouping_settings import (
     MAX_SUBGROUP_SIZE,
     GroupingMode,
     grouping_config,
+    roster_enabled,
     save_grouping_config,
+    save_roster_enabled,
 )
 from app.accounts.roles import ADMIN, DEAN, STUDENT
 from app.accounts.roster_models import StudentEnrollment, StudentTransfer
@@ -56,6 +65,10 @@ class GroupingSettingsInput(RosterInput):
     transfers_need_approval: bool = True
 
 
+class RosterModeInput(RosterInput):
+    enabled: StrictBool
+
+
 class DecisionInput(RosterInput):
     ids: list[PositiveInt] = Field(min_length=1, max_length=100)
     approve: bool
@@ -73,9 +86,9 @@ def _staff(account: Account = Depends(current_user)) -> Account:
     return account
 
 
-def _settings():
+def _settings(db: Session):
     settings = dependencies.get_settings()
-    if not settings.strict_student_groups:
+    if not roster_enabled(db, settings):
         raise HTTPException(409, "strict_student_groups_disabled")
     return settings
 
@@ -104,7 +117,7 @@ def _group_data(group: SmallGroup) -> dict:
 
 @router.get("/student-groups/me")
 def student_groups(db: Session = Depends(get_db), student: Account = Depends(_student)):
-    enabled = dependencies.get_settings().strict_student_groups
+    enabled = roster_enabled(db, dependencies.get_settings())
     enrollment = db.get(StudentEnrollment, student.id) if enabled else None
     confirmed = roster.enrollment_confirmed(student, enrollment)
     groups = _groups(db, {student.course_group_id}) if confirmed else []
@@ -147,8 +160,8 @@ def submit_transfer(
     db: Session = Depends(get_db),
     student: Account = Depends(_student),
 ):
-    _settings()
     lock_revision(db, changed=False)
+    _settings(db)
     db.refresh(student)
     config = _config(db)
     if not config.transfers_enabled:
@@ -179,7 +192,7 @@ def submit_transfer(
 
 @router.get("/student-roster/options")
 def roster_options(db: Session = Depends(get_db), actor: Account = Depends(_staff)):
-    if not dependencies.get_settings().strict_student_groups:
+    if not roster_enabled(db, dependencies.get_settings()):
         return {
             "enabled": False,
             "terms": [],
@@ -211,7 +224,7 @@ def roster_options(db: Session = Depends(get_db), actor: Account = Depends(_staf
 
 @router.get("/student-roster/requests")
 def pending_requests(db: Session = Depends(get_db), actor: Account = Depends(_staff)):
-    _settings()
+    _settings(db)
     courses = roster.scoped_courses(actor).with_only_columns(CourseGroup.id)
     learners = (
         select(StudentEnrollment, Account)
@@ -263,8 +276,8 @@ def pending_requests(db: Session = Depends(get_db), actor: Account = Depends(_st
 def upload_roster(
     body: ImportInput, db: Session = Depends(get_db), actor: Account = Depends(_staff)
 ):
-    settings = _settings()
     lock_revision(db, changed=False)
+    settings = _settings(db)
     db.refresh(actor)
     _staff(actor)
     config = grouping_config(db, settings)
@@ -290,8 +303,8 @@ def assign_enrollment(
     db: Session = Depends(get_db),
     actor: Account = Depends(_staff),
 ):
-    settings = _settings()
     lock_revision(db, changed=False)
+    settings = _settings(db)
     db.refresh(actor)
     _staff(actor)
     roster.approve_enrollment(
@@ -312,8 +325,8 @@ def transfer_decision(
     db: Session = Depends(get_db),
     actor: Account = Depends(_staff),
 ):
-    settings = _settings()
     lock_revision(db, changed=False)
+    settings = _settings(db)
     db.refresh(actor)
     _staff(actor)
     ids = list(dict.fromkeys(body.ids))
@@ -368,13 +381,41 @@ def update_grouping_settings(
     return after.data()
 
 
+@router.put("/student-roster/mode")
+def update_roster_mode(
+    body: RosterModeInput,
+    db: Session = Depends(get_db),
+    actor: Account = Depends(administrator),
+):
+    lock_revision(db, changed=False)
+    db.refresh(actor)
+    administrator(actor)
+    before = roster_enabled(db, dependencies.get_settings())
+    save_roster_enabled(db, actor, body.enabled)
+    if body.enabled and not before:
+        roster.stage_open_registrations(db)
+    elif before and not body.enabled:
+        roster.release_pending_enrollments(db)
+    record_audit(
+        db,
+        actor,
+        "student_roster.mode_updated",
+        "system_settings",
+        None,
+        before={"roster_enabled": before},
+        after={"roster_enabled": body.enabled},
+    )
+    db.commit()
+    return {"enabled": body.enabled}
+
+
 @router.get("/student-roster/courses/{course_id}/students")
 def course_students(
     course_id: PositiveInt,
     db: Session = Depends(get_db),
     actor: Account = Depends(_staff),
 ):
-    _settings()
+    _settings(db)
     students = roster.course_students(db, actor, course_id)
     size = _config(db).size_for(course_id)
     return {
@@ -397,8 +438,8 @@ def move_student(
     db: Session = Depends(get_db),
     actor: Account = Depends(_staff),
 ):
-    settings = _settings()
     lock_revision(db, changed=False)
+    settings = _settings(db)
     db.refresh(actor)
     _staff(actor)
     previous = db.scalar(select(Account.small_group_id).where(Account.id == account_id))

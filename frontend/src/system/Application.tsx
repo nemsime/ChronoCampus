@@ -65,7 +65,8 @@ export function navigationForRole(role: Account["role"], strictStudentGroups = f
       { id: "diagnostics", icon: Activity, group: "navigationAdmin" },
       { id: "suggestions", icon: Lightbulb, group: "navigationAdmin" },
     ] : []),
-    ...(strictStudentGroups && role === "admin" ? [{ id: "studentRoster", icon: UsersRound, group: "navigationAdmin" }] : []),
+    // Admins always reach the roster page: that is where they turn student rosters on.
+    ...(role === "admin" ? [{ id: "studentRoster", icon: UsersRound, group: "navigationAdmin" }] : []),
     ...(strictStudentGroups && role === "student" ? [{ id: "studentGroups", icon: UsersRound, group: "navigationPersonal" }] : []),
     { id: "feedback", icon: MessageSquare, group: "navigationPersonal" },
     { id: "account", icon: UserRound, group: "navigationPersonal" },
@@ -176,15 +177,18 @@ function Workspace() {
     window.addEventListener("suggestions-updated", load);
     return () => { active = false; window.clearInterval(timer); window.removeEventListener("suggestions-updated", load); };
   }, [account]);
+  useEffect(() => setStrictStudentGroups(false), [account]);
   useEffect(() => {
-    setStrictStudentGroups(false);
     if (!account || account.must_change_password || account.role === "lecturer") return;
     let active = true;
-    void api<{ strict_student_groups: boolean }>("/auth/registration-config")
+    // Admins switch rosters from the web: pick a change up on navigation and focus.
+    const load = () => void api<{ strict_student_groups: boolean }>("/auth/registration-config")
       .then(config => { if (active) setStrictStudentGroups(config.strict_student_groups); })
       .catch(() => {});
-    return () => { active = false; };
-  }, [account]);
+    load();
+    window.addEventListener("focus", load);
+    return () => { active = false; window.removeEventListener("focus", load); };
+  }, [account, page]);
   if (!ready)
     return <div className="loading-screen"><span className="brand">ChronoCampus</span><LoadingState /></div>;
   if (!account || authLink.token)
@@ -200,9 +204,7 @@ function Workspace() {
       />
     );
   const navigation = navigationForRole(account.role, strictStudentGroups);
-  const settingsPages = [
-    ...(strictStudentGroups ? ["studentRoster"] : []), "timetableRules", "academicCalendar",
-  ];
+  const settingsPages = ["studentRoster", "timetableRules", "academicCalendar"];
   return (
     <div className={`workspace${sidebarCollapsed ? " sidebar-collapsed" : ""}`}>
       <a className="skip-link" href="#main-content">{t("skipContent")}</a>

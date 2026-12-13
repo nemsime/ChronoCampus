@@ -111,6 +111,8 @@ def client(database, monkeypatch, tmp_path):
     monkeypatch.setattr("app.accounts.mail.get_settings", lambda: settings)
     monkeypatch.setattr("app.jobs.io_worker.get_settings", lambda: settings)
     monkeypatch.setattr("app.jobs.queue.get_settings", lambda: settings)
+    # Student schedule access reads STRICT_STUDENT_GROUPS: never the developer's .env.
+    monkeypatch.setattr("app.scheduling.queries.get_settings", lambda: settings)
 
     def override():
         try:

@@ -10,6 +10,7 @@ from test_workflow import login
 
 from app.accounts import router as auth
 from app.accounts.mail import decrypt_payload
+from app.accounts.roster_models import StudentEnrollment
 from app.core.security import token_hash
 from app.db.models import Account, ResetToken
 from app.db.utc import utc_now
@@ -281,3 +282,55 @@ def test_strict_registration_assigns_matching_roster_only_after_verification(cli
     profile = client.get("/api/auth/me").json()["user"]
     assert profile["course_group_id"] == group.id
     assert profile["small_group_id"] == small.id
+
+
+def test_web_roster_switch_drives_registration_and_moves_waiting_students(client, campus):
+    db, group = campus["db"], campus["group"]
+    assert auth.get_settings().strict_student_groups is False
+
+    def switch(enabled):
+        login(client, "admin@example.invalid")
+        response = client.put("/api/student-roster/mode", json={"enabled": enabled})
+        assert response.status_code == 200, response.text
+
+    def sign_up(email, **fields):
+        return client.post("/api/auth/register", json={"email": email, **fields})
+
+    def verify():
+        response = client.post("/api/auth/verify-email", json={
+            "token": raw_token(db), "password": PASSWORD,
+        })
+        assert response.status_code == 204, response.text
+
+    def account(email):
+        db.expire_all()
+        return db.scalar(select(Account).where(Account.email == email))
+
+    # On from the web: registration needs full names and waits for a roster check.
+    switch(True)
+    refused = sign_up("ani@example.invalid", display_name="Ani", course_group_id=group.id)
+    assert refused.status_code == 422
+    assert refused.json()["detail"] == "student_name_required"
+    assert sign_up("ani@example.invalid", course_group_id=group.id,
+                   surname="Սարգսյան", given_name="Անի").status_code == 202
+    verify()
+    waiting = account("ani@example.invalid")
+    assert waiting.course_group_id is None
+    assert db.get(StudentEnrollment, waiting.id).confirmed is False
+
+    # Off: the waiting student takes the intake given at registration.
+    switch(False)
+    assert account("ani@example.invalid").course_group_id == group.id
+    assert sign_up("open@example.invalid", display_name="Open Student",
+                   course_group_id=group.id).status_code == 202
+    verify()
+    opened = account("open@example.invalid")
+    assert opened.course_group_id == group.id
+    assert db.get(StudentEnrollment, opened.id) is None
+
+    # On again: open-mode students, old and new, wait in the queue for staff.
+    switch(True)
+    queue = client.get("/api/student-roster/requests").json()["enrollments"]
+    assert {row["email"] for row in queue} == {
+        "ani@example.invalid", "open@example.invalid", campus["student"].email,
+    }

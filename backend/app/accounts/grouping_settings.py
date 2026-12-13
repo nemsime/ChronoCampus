@@ -17,7 +17,40 @@ COURSE_SIZES_KEY = "student_subgroup_course_sizes"
 TRANSFERS_KEY = "student_transfers_enabled"
 APPROVAL_KEY = "student_transfers_need_approval"
 KEYS = (MODE_KEY, SIZE_KEY, COURSE_SIZES_KEY, TRANSFERS_KEY, APPROVAL_KEY)
+ROSTER_KEY = "student_roster_enabled"
 MAX_SUBGROUP_SIZE = 500
+
+
+def roster_setting(value: str | None, settings) -> bool:
+    """The stored switch (JSON text); unset or unreadable uses STRICT_STUDENT_GROUPS."""
+    if value is not None:
+        try:
+            parsed = json.loads(value)
+        except ValueError:
+            parsed = None
+        if isinstance(parsed, bool):
+            return parsed
+    return settings.strict_student_groups
+
+
+def roster_enabled(db: Session, settings) -> bool:
+    """Whether student rosters are on: the admin's choice, else STRICT_STUDENT_GROUPS.
+
+    Always re-read, so a caller holding the write lock sees a switch committed after
+    its session first loaded the row.
+    """
+    row = db.get(SystemSetting, ROSTER_KEY, populate_existing=True)
+    return roster_setting(row.value if row else None, settings)
+
+
+def save_roster_enabled(db: Session, actor: Account, enabled: bool) -> None:
+    row = db.get(SystemSetting, ROSTER_KEY)
+    if row is None:
+        row = SystemSetting(key=ROSTER_KEY)
+        db.add(row)
+    row.value = json.dumps(enabled)
+    row.updated_by = actor.id
+    row.updated_at = utc_now()
 
 
 def _valid_size(value: object) -> bool:

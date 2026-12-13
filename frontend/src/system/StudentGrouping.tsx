@@ -159,6 +159,26 @@ function RosterImportReport({ report }: { report: ImportReport }) {
   </div>;
 }
 
+export function saveRosterMode(enabled: boolean) {
+  return api<{ enabled: boolean }>("/student-roster/mode", "PUT", { enabled });
+}
+
+/** Whether the admin confirms switching rosters away from `enabled`. */
+export function confirmRosterMode(enabled: boolean, ask: (message: string) => boolean, t: (key: string) => string) {
+  return ask(t(enabled ? "rosterModeOffConfirm" : "rosterModeOnConfirm"));
+}
+
+export function RosterModePanel({ enabled, busy, save }: { enabled: boolean; busy: boolean; save: (enabled: boolean) => void }) {
+  const { t } = useLanguage();
+  return <section className="panel">
+    <h2>{t("rosterMode")}</h2>
+    <p>{t(enabled ? "rosterModeOnHelp" : "rosterModeOffHelp")}</p>
+    <button type="button" className={enabled ? "secondary" : undefined} disabled={busy} onClick={() => {
+      if (confirmRosterMode(enabled, message => window.confirm(message), t)) save(!enabled);
+    }}>{t(enabled ? "rosterModeTurnOff" : "rosterModeTurnOn")}</button>
+  </section>;
+}
+
 function GroupingSettingsPanel({ settings, intakes, editable, busy, save }: {
   settings: GroupingSettings;
   intakes: RosterOptions["groups"];
@@ -413,6 +433,14 @@ export function StudentRoster({ role }: { role: "admin" | "dean" }) {
     });
   }
 
+  function saveMode(enabled: boolean) {
+    void run(async () => {
+      await saveRosterMode(enabled);
+      setRequests(undefined);
+      refresh();
+    });
+  }
+
   const cohortLabel = (id: number) => options?.groups.find(group => group.id === id)?.group_code ?? String(id);
 
   return <>
@@ -420,6 +448,7 @@ export function StudentRoster({ role }: { role: "admin" | "dean" }) {
     <ErrorBox error={failure} />
     <ErrorBox error={error} />
     {!options && !failure && <LoadingState />}
+    {options && !dean && <RosterModePanel enabled={options.enabled} busy={busy} save={saveMode} />}
     {options?.enabled && <>
       <GroupingSettingsPanel key={JSON.stringify(options.grouping)} settings={options.grouping} intakes={options.groups} editable={!dean} busy={busy} save={saveSettings} />
       <SubgroupBoard intakes={options.groups} admin={!dean} busy={busy} run={run} changed={refresh} refreshSignal={revision} />
