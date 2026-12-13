@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import {
   CalendarDays,
+  CalendarCheck,
   Landmark,
   CalendarRange,
   MessageSquare,
@@ -37,6 +38,7 @@ import { PersonalSchedule } from "./Schedule";
 import { Overview } from "./Overview";
 import { StudentGroups, StudentRoster } from "./StudentGrouping";
 import { TimetableRules } from "./TimetableRules";
+import { AcademicCalendar } from "./AcademicCalendar";
 import { DeanTimetables } from "./Dean";
 import { Suggestions } from "./Suggestions";
 import { Feedback } from "./Feedback";
@@ -59,6 +61,7 @@ export function navigationForRole(role: Account["role"], strictStudentGroups = f
       { id: "university", icon: Landmark, group: "navigationAdmin" },
       { id: "semester", icon: CalendarRange, group: "navigationAdmin" },
       { id: "timetableRules", icon: SlidersHorizontal, group: "navigationAdmin" },
+      { id: "academicCalendar", icon: CalendarCheck, group: "navigationAdmin" },
       { id: "diagnostics", icon: Activity, group: "navigationAdmin" },
       { id: "suggestions", icon: Lightbulb, group: "navigationAdmin" },
     ] : []),
@@ -197,6 +200,9 @@ function Workspace() {
       />
     );
   const navigation = navigationForRole(account.role, strictStudentGroups);
+  const settingsPages = [
+    ...(strictStudentGroups ? ["studentRoster"] : []), "timetableRules", "academicCalendar",
+  ];
   return (
     <div className={`workspace${sidebarCollapsed ? " sidebar-collapsed" : ""}`}>
       <a className="skip-link" href="#main-content">{t("skipContent")}</a>
@@ -291,6 +297,16 @@ function Workspace() {
         </header>
         <main id="main-content" ref={main} tabIndex={-1}>
           <ErrorBox error={error} />
+          {account.role === "admin" && settingsPages.includes(activePage) && (
+            <nav className="admin-area-tabs settings-tabs" aria-label={t("adminSettings")}>
+              <span className="eyebrow">{t("adminSettings")}</span>
+              {settingsPages.map(id => <button type="button" key={id}
+                className={id === activePage ? "active" : "secondary"}
+                aria-current={id === activePage ? "page" : undefined} onClick={() => navigate(id)}>
+                {t(id === "studentRoster" ? "draftGroupsStep" : id)}
+              </button>)}
+            </nav>
+          )}
           <DiagnosticBoundary
             key={activePage}
             message={t("frontendFailure")}
@@ -324,6 +340,8 @@ function Workspace() {
               <Planner initialVersionId={plannerVersion} createOnOpen={plannerStart.createDraft} initialTermId={plannerStart.termId} onOpenSetup={() => navigate("semester")} />
             ) : activePage === "timetableRules" && account.role === "admin" ? (
               <TimetableRules />
+            ) : activePage === "academicCalendar" && account.role === "admin" ? (
+              <AcademicCalendar onOpenSetup={() => navigate("semester")} />
             ) : activePage === "diagnostics" && account.role === "admin" ? (
               <Diagnostics />
             ) : activePage === "timetables" && account.role === "dean" ? (

@@ -10,6 +10,14 @@ from app.accounts.roles import ADMIN, DEAN, LECTURER, STUDENT
 from app.accounts.roster import subgroup_occupancy
 from app.accounts.router import EmailInput, revoke_sessions
 from app.calendar.rules import academic_start_year, pe_workload_errors
+from app.calendar.settings import (
+    AcademicCalendarInput,
+    calendar_view,
+    refresh_period_weeks,
+    save_calendar,
+    setting_key,
+    week_settings,
+)
 from app.core.security import password_hash
 from app.db import models as m
 from app.db.session import get_db, lock_revision
@@ -146,12 +154,12 @@ def validate_calendar_workloads(db, resource, data, existing):
     ):
         raise HTTPException(422, "indivisible_workload")
     pe = (scope, m.Workload.lesson_type == "pe")
-    if db.scalar(
-        select(m.Workload.id)
-        .where(*pe, m.Workload.semester_hours != 2 * weeks * (units or 0))
-        .limit(1)
-    ):
-        raise HTTPException(422, "pe_weekly_hours")
+    for term_id, hours in db.execute(
+        select(m.Workload.term_id, m.Workload.semester_hours).where(*pe).distinct()
+    ).all():
+        effective = week_settings(db, term_id).teaching_weeks or weeks
+        if hours != 2 * effective * (units or 0):
+            raise HTTPException(422, "pe_weekly_hours")
     if resource == "terms":
         year = academic_start_year(data["academic_year"], data["starts_on"])
         if db.scalar(
@@ -184,6 +192,17 @@ def validate_domain(db, resource, data, existing, actor):
                 if not found:
                     raise HTTPException(422, "invalid_reference")
     validate_calendar_workloads(db, resource, data, existing)
+    if resource == "terms" and existing and (
+        data["starts_on"] != existing.starts_on or data["ends_on"] != existing.ends_on
+    ):
+        for related in (m.ExamWeek, m.Holiday, m.TeachingPeriod, m.ExtraPermission):
+            start, end = ((related.day, related.day) if related is m.Holiday
+                          else (related.starts_on, related.ends_on))
+            if db.scalar(select(related.id).where(
+                related.term_id == existing.id,
+                (start < data["starts_on"]) | (end > data["ends_on"]),
+            ).limit(1)):
+                raise HTTPException(422, "outside_term")
     if resource == "users":
         try:
             data["email"] = EmailInput(email=data["email"]).email
@@ -308,6 +327,14 @@ def validate_domain(db, resource, data, existing, actor):
         )
         if not term.starts_on <= start <= end <= term.ends_on:
             raise HTTPException(422, "outside_term")
+        if resource == "holidays":
+            duplicate = select(m.Holiday.id).where(
+                m.Holiday.term_id == term.id, m.Holiday.day == start,
+            )
+            if existing:
+                duplicate = duplicate.where(m.Holiday.id != existing.id)
+            if db.scalar(duplicate.limit(1)):
+                raise HTTPException(422, "duplicate_holiday")
     if resource == "workloads":
         term = require_record(db, m.Term, data["term_id"])
         calendar = require_record(db, m.CalendarConfig, term.calendar_id)
@@ -316,8 +343,10 @@ def validate_domain(db, resource, data, existing, actor):
         if major.study_form != calendar.study_form:
             raise HTTPException(422, "study_form_mismatch")
         if data["lesson_type"] == "pe":
+            config = serialize(calendar, db)
+            config["teaching_weeks"] = week_settings(db, term.id).teaching_weeks or calendar.teaching_weeks
             errors = pe_workload_errors(
-                data, serialize(group, db), serialize(term, db), serialize(calendar, db)
+                data, serialize(group, db), serialize(term, db), config
             )
             if errors:
                 raise HTTPException(422, errors[0])
@@ -347,6 +376,35 @@ def validate_domain(db, resource, data, existing, actor):
         ):
             if any(getattr(existing, key) != value for key, value in data.items()):
                 raise HTTPException(409, "workload_has_occurrences")
+
+
+@router.get("/academic-calendar/{term_id}")
+def read_academic_calendar(term_id: int, db: Session = Depends(get_db)):
+    term = db.get(m.Term, term_id)
+    if not term:
+        raise HTTPException(404, "term_not_found")
+    return calendar_view(db, term)
+
+
+@router.put("/academic-calendar/{term_id}")
+def update_academic_calendar(
+    term_id: int,
+    body: AcademicCalendarInput,
+    db: Session = Depends(get_db),
+    actor: m.Account = Depends(administrator),
+):
+    body.check_calendar()
+    lock_revision(db)
+    db.refresh(actor)
+    administrator(actor)
+    term = db.get(m.Term, term_id)
+    if not term:
+        raise HTTPException(404, "term_not_found")
+    data = dict(serialize(term, db), starts_on=body.starts_on, ends_on=body.ends_on)
+    validate_calendar_workloads(db, "terms", data, term)
+    result = save_calendar(db, term, body, actor)
+    db.commit()
+    return result
 
 
 @router.get("/catalog/{resource}")
@@ -395,6 +453,9 @@ def save_record(resource, body, db, actor, identifier=None):
         setattr(row, key, value)
     db.add(row)
     db.flush()
+    if resource == "periods":
+        for term_id in {row.term_id, before.get("term_id", row.term_id)}:
+            refresh_period_weeks(db, term_id, actor)
     if equipment is not None:
         db.execute(delete(m.RoomEquipment).where(m.RoomEquipment.room_id == row.id))
         db.add_all(
@@ -428,5 +489,10 @@ def delete_record(resource: str, identifier: int, db: Session = Depends(get_db),
     record_audit(db, actor, "catalog.deleted", resource, identifier, before=serialize(row, db))
     if resource == "rooms":
         db.execute(delete(m.RoomEquipment).where(m.RoomEquipment.room_id == identifier))
+    if resource == "terms":
+        db.execute(delete(m.SystemSetting).where(m.SystemSetting.key == setting_key(identifier)))
     db.delete(row)
+    if resource == "periods":
+        db.flush()
+        refresh_period_weeks(db, row.term_id, actor)
     db.commit()

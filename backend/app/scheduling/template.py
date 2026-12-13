@@ -29,6 +29,9 @@ def derive_template(assignments, term, holidays, config):
     holiday_days = {str(h['day'] if isinstance(h, dict) else h) for h in holidays}
     disruptions = {d['occurrence_id']: d for d in config.get('disruptions', [])}
     result = dict(template_rows=[], exceptions=explicit_exceptions, irregular=[])
+    kinds = ('every', 'numerator', 'denominator')
+    if term.get('week_pattern') in {'every_other', 'alternating'}:
+        kinds = ('numerator', 'denominator')
     components = defaultdict(list)
     for row in rows:
         key = tuple(row.get(k) for k in ('version_id', 'course_group_id', 'component_id',
@@ -50,7 +53,7 @@ def derive_template(assignments, term, holidays, config):
             members = [r for r in members if r in remaining]
             if not members:
                 continue
-            for kind in ('every', 'numerator', 'denominator'):
+            for kind in kinds:
                 expected = {str(d) for d in dates if d.weekday() == weekday
                             and str(d) not in holiday_days | cancelled
                             and (kind == 'every' or parity(term['starts_on'], d) == kind)}

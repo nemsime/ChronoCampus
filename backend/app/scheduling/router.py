@@ -20,6 +20,7 @@ from app.scheduling.moves import move_candidate
 from app.scheduling.snapshot import (
     build_snapshot,
     current_assignments,
+    publication_configuration,
     record,
 )
 from app.scheduling.timetable_rules import (
@@ -440,7 +441,7 @@ def publish(identifier: int, body: RevisionInput, db: Session = Depends(get_db),
     version.published_at = utc_now()
     version.revision += 1
     version.report = report
-    version.configuration = {"term": snapshot["term"], "calendar": snapshot["calendar"]}
+    version.configuration = publication_configuration(snapshot)
     record_audit(db, actor, "schedule.published", "schedule", identifier,
                  before={"status": "draft"}, after={"status": "published", "cohort_ids": version.cohort_ids})
     db.commit()

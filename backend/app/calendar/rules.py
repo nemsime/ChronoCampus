@@ -58,22 +58,27 @@ def dates_between(start, end):
 
 
 def teaching_dates(snapshot: dict, group_id: int) -> list[date]:
+    """Eligible days before holiday policy. Exams never shift term week parity."""
     term, config = snapshot["term"], snapshot["calendar"]
     periods = [p for p in snapshot["periods"] if p["course_group_id"] == group_id]
     if not periods:
         periods = [p for p in snapshot["periods"] if p["course_group_id"] is None]
     if not periods:
         return []
+    exam_days = {
+        day
+        for exam in term.get("exam_weeks", ())
+        for day in dates_between(exam["starts_on"], exam["ends_on"])
+    }
+    every_other = term.get("week_pattern") == "every_other"
+    selected_parity = "denominator" if term.get("first_week") == "even" else "numerator"
     return [
         day
         for day in dates_between(term["starts_on"], term["ends_on"])
         if day.weekday() in config["weekdays"]
-        and (
-            not periods
-            or any(
-                as_date(p["starts_on"]) <= day <= as_date(p["ends_on"]) for p in periods
-            )
-        )
+        and day not in exam_days
+        and (not every_other or parity(term["starts_on"], day) == selected_parity)
+        and any(as_date(p["starts_on"]) <= day <= as_date(p["ends_on"]) for p in periods)
     ]
 
 

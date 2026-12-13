@@ -127,9 +127,9 @@ export const ruleMessages: Record<string, [string, string, string]> = {
     "This additional lesson is not permitted on this date.",
   ],
   outside_teaching_period: [
-    "Дата вне периода занятий или учебных дней.",
-    "Ամսաթիվը դուրս է դասերի ժամանակահատվածից կամ ուսումնական օրերից։",
-    "Date is outside teaching periods or teaching weekdays.",
+    "На эту дату занятия не предусмотрены. Проверьте учебные дни, чередование недель и даты экзаменов.",
+    "Այս օրը դասեր նախատեսված չեն։ Ստուգեք ուսումնական օրերը, շաբաթների հերթագայությունը և քննությունների ամսաթվերը։",
+    "This date is outside teaching time. Check teaching days, week patterns and exam dates.",
   ],
   outside_operating_hours: [
     "Пара выходит за допустимое время работы.",

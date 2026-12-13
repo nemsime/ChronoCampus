@@ -9,6 +9,7 @@ from sqlalchemy.orm import Session
 
 from app.accounts.roles import LECTURER
 from app.calendar.rules import required_pairs
+from app.calendar.settings import apply_calendar
 from app.db import models as m
 from app.scheduling.timetable_rules import timetable_rules
 
@@ -88,6 +89,7 @@ def build_snapshot(
         "cohort_ids": version.cohort_ids,
         "workloads": [record(w) for w in workloads],
     }
+    apply_calendar(db, snapshot["term"], snapshot["calendar"])
     for key, model in (
         ("groups", m.CourseGroup),
         ("subgroups", m.SmallGroup),
@@ -184,6 +186,21 @@ def build_snapshot(
     snapshot["data_revision"] = db.get(m.DataRevision, 1).revision
     snapshot["model_version"] = 1
     return snapshot
+
+
+def publication_configuration(snapshot: dict) -> dict:
+    """Keep semester templates independent of subsequent calendar edits."""
+    groups = set(snapshot["cohort_ids"])
+    return {
+        "term": snapshot["term"],
+        "calendar": snapshot["calendar"],
+        "holiday_days": [item["day"] for item in snapshot["holidays"]],
+        "periods": [
+            {key: item[key] for key in ("course_group_id", "starts_on", "ends_on")}
+            for item in snapshot["periods"]
+            if item["course_group_id"] is None or item["course_group_id"] in groups
+        ],
+    }
 
 
 def snapshot_hash(snapshot: dict) -> str:
