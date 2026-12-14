@@ -91,7 +91,7 @@ Completion requires all in-scope cases to pass or have an explicitly accepted de
 
 ### Prerequisites and configuration
 
-- Python 3.11+, Node.js 20.19+ or 22.12+, a reachable SQL Server, unixODBC on Linux, and Microsoft ODBC Driver 18. See [README setup](../README.md#run-locally-on-windows-or-linux) for installation links.
+- Python 3.11+, Node.js 20.19+ or 22.12+, a reachable SQL Server, unixODBC on Linux, and Microsoft ODBC Driver 18. See [README setup](../../../README.md#run-locally-on-windows-or-linux) for installation links.
 - Create an empty isolated database, or restore a backup into an isolated database. Apply Alembic migrations with an account permitted to change its schema. Do not run the archived destructive `backend/db/ChronoCampus.sql` as an upgrade.
 - For a fresh checkout, install dependencies with the commands below. Copy `.env.example` only when `backend/.env` does not already exist; preserve existing private configuration.
 
@@ -202,7 +202,7 @@ Read current random passwords privately from ignored `backend/.demo-credentials.
 | Holiday | 2026-09-21; exempt policy. |
 | Rooms | `D001`–`D004` lecture halls; `D005`–`D008` labs; `D009`–`D012` classrooms. |
 
-These dates, hours, names, and part-time settings are illustrative. Their origin and limits are in [demo-data.md](demo-data.md). Choose the actual demo dates in Timetable filters even if today's default range is elsewhere. Generation across all demo cohorts can take the configured search budget plus preparation; use one cohort first.
+These dates, hours, names, and part-time settings are illustrative. Their origin and limits are in [demo-data.md](../../demo-data.md). Choose the actual demo dates in Timetable filters even if today's default range is elsewhere. Generation across all demo cohorts can take the configured search budget plus preparation; use one cohort first.
 
 ### Option B: small reproducible QA fixture
 
@@ -509,7 +509,7 @@ Use an administrator and a known failed request ID, completed run IDs, and a few
 | DIAG-09 | Sign in as student/lecturer and request diagnostics; repeat anonymously. | 403 for ordinary authenticated users, 401 anonymously. Optional metrics token grants metrics access only, not general administrator access. |
 | DIAG-10 | After runtime restart, compare audit/run/attempt history with Events and process counters. | SQL-backed history persists; current-process event buffer and metrics can reset. Old missing progress fields show absent/— rather than fabricated values. |
 
-For troubleshooting details and optional Grafana/Prometheus setup, see [observability.md](observability.md). Optional monitoring requires its own executed acceptance; it is not required for native local diagnostics.
+For troubleshooting details and optional Grafana/Prometheus setup, see [observability.md](../../observability.md). Optional monitoring requires its own executed acceptance; it is not required for native local diagnostics.
 
 ## 15. Runtime and worker recovery
 
@@ -541,7 +541,7 @@ backend/.venv/bin/python -m app.local_runtime stop
 
 Defaults are a 60-second lease, 10-second heartbeat, three maximum attempts, and retry delays of about 5/20 seconds plus jitter. Solver termination and startup add time; use observed state/deadline rather than an exact stopwatch assertion. No unchanged progress timestamp alone proves a hung solver.
 
-Inspect `.runtime/*.stdout.log`, `.runtime/*.stderr.log`, and `backend/.logs/events.jsonl-<instance_id>` privately. Separate process files and rotation are expected. Keep sensitive runtime artifacts out of Git. For a repeatable lease/fencing/concurrent-claim test, follow the opt-in isolated SQL Server tests in [README](../README.md#verification); this manual restart pass does not establish all concurrency guarantees.
+Inspect `.runtime/*.stdout.log`, `.runtime/*.stderr.log`, and `backend/.logs/events.jsonl-<instance_id>` privately. Separate process files and rotation are expected. Keep sensitive runtime artifacts out of Git. For a repeatable lease/fencing/concurrent-claim test, follow the opt-in isolated SQL Server tests in [README](../../../README.md#verification); this manual restart pass does not establish all concurrency guarantees.
 
 ## 16. Languages, mobile layout, and accessibility
 
@@ -644,11 +644,11 @@ Cleanup complete / residual changes:
 Acceptance decision / reviewer / date:
 ```
 
-Automated checks complement this manual pass. For a release/change validation, use the [README verification commands](../README.md#verification), CI and isolated SQL Server tests as appropriate. Record actual commands/results separately; do not copy historical passing counts from [verification.md](verification.md).
+Automated checks complement this manual pass. For a release/change validation, use the [README verification commands](../../../README.md#verification), CI and isolated SQL Server tests as appropriate. Record actual commands/results separately; do not copy historical passing counts from [verification.md](verification.md).
 
 Current boundaries: automatic exam scheduling, Word import, Microsoft SSO, general notifications, automatic alphabetical student allocation, and in-place revision of already materialized workloads are outside this version. The active UI also has no timetable export, attachment upload, theme switch, or drag-and-drop scheduling. University dates/academic units and part-time sessions require confirmation; demo values do not supply it.
 
-Source references for maintaining this guide: [catalog fields](../frontend/src/system/catalogSchema.ts), [active interface](../frontend/src/system/Application.tsx), [academic validation](../backend/app/academics/router.py), [scheduling operations](../backend/app/scheduling/router.py), [schedule reads](../backend/app/scheduling/queries.py), [durable generation](../backend/app/jobs/generation.py), [end-to-end regression tests](../backend/tests/test_workflow.py), [local runtime](local-runtime.md), and [requirements](requirements.md).
+Source references for maintaining this guide: [catalog fields](../../../frontend/src/system/catalogSchema.ts), [active interface](../../../frontend/src/system/Application.tsx), [academic validation](../../../backend/app/academics/router.py), [scheduling operations](../../../backend/app/scheduling/router.py), [schedule reads](../../../backend/app/scheduling/queries.py), [durable generation](../../../backend/app/jobs/generation.py), [end-to-end regression tests](../../../backend/tests/test_workflow.py), [local runtime](../../local-runtime.md), and [requirements](../../requirements.md).
 
 ## Декан, предложения и недельная сетка
 

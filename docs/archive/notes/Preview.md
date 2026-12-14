@@ -1,6 +1,6 @@
 # ChronoCampus: current system and final project specification
 
-> Historical review of the repository on 22 October 2026, before the modular implementation. Statements below about missing features, prototype authentication, and untested SQL describe that earlier state. For the current implementation, start with the [README](../README.md), [confirmed requirements](requirements.md), [architecture](architecture.md), and [verification record](verification.md). The [contribution record](contributions.md) identifies what changed afterward.
+> Historical review of the repository on 22 October 2026, before the modular implementation. Statements below about missing features, prototype authentication, and untested SQL describe that earlier state. For the current implementation, start with the [README](../../../README.md), [confirmed requirements](../../requirements.md), [architecture](../../architecture.md), and [verification record](verification.md). The [contribution record](contributions.md) identifies what changed afterward.
 
 Repository review date: 22 October 2026.
 
@@ -12,10 +12,10 @@ This document distinguishes **existing implementation**, **evidence from univers
 
 | Source | What it establishes |
 | --- | --- |
-| [Frontend](../frontend/src/) and [package manifest](../frontend/package.json) | React/TypeScript/Vite interface, mock data, local interactions, and current data models. |
-| [Database script](../backend/db/ChronoCampus.sql) | SQL Server schema, constraints, triggers, views, scheduling procedures, and sample records. |
-| [B1kurs1-1.doc](B1kurs1-1.doc), [B2kurs1-1.doc](B2kurs1-1.doc), [B3kurs1-1.doc](B3kurs1-1.doc), [B3kurs1.doc](B3kurs1.doc), [B4kurs1.doc](B4kurs1.doc) | Examples of the university's regular timetable grids, grouped by the document naming convention for course years. |
-| [heraka-1-kurs.doc](heraka-1-kurs.doc), [heraka-2-kurs.doc](heraka-2-kurs.doc), [heraka-3kurs.doc](heraka-3kurs.doc), [heraka-4-kurs.doc](heraka-4-kurs.doc) | Examples associated with the university's հեռակա study form, including parenthesized group labels and an additional lesson block in one document. |
+| [Frontend](../../../frontend/src/) and [package manifest](../../../frontend/package.json) | React/TypeScript/Vite interface, mock data, local interactions, and current data models. |
+| [Database script](../../../backend/db/ChronoCampus.sql) | SQL Server schema, constraints, triggers, views, scheduling procedures, and sample records. |
+| B1kurs1-1.doc, B2kurs1-1.doc, B3kurs1-1.doc, B3kurs1.doc, B4kurs1.doc | Examples of the university's regular timetable grids, grouped by the document naming convention for course years. |
+| heraka-1-kurs.doc, heraka-2-kurs.doc, heraka-3kurs.doc, heraka-4-kurs.doc | Examples associated with the university's հեռակա study form, including parenthesized group labels and an additional lesson block in one document. |
 
 All nine Word files were extracted as Unicode text for inspection. They contain timetable tables rather than a written scheduling policy. Text extraction does not preserve all merged cells, horizontal divisions, or visual relationships. Consequently, the exact meaning of stacked entries, week divisions, and some subgroup labels needs visual verification against the originals. The documents also come from different saved revisions; they must not be combined into one supposedly current semester without confirmation.
 

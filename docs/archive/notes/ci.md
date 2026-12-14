@@ -1,6 +1,6 @@
 # Continuous integration
 
-[ChronoCampus CI](../.github/workflows/ci.yml) runs on every pull request to `main`, on pushes to `main`, and on manual dispatch. Pull requests test GitHub's merge result with the base branch. There are no path filters. Superseded runs are cancelled.
+[ChronoCampus CI](../../../.github/workflows/ci.yml) runs on every pull request to `main`, on pushes to `main`, and on manual dispatch. Pull requests test GitHub's merge result with the base branch. There are no path filters. Superseded runs are cancelled.
 
 | Check | Environment | Validation |
 | --- | --- | --- |
@@ -14,7 +14,7 @@ Actions are pinned to full commit hashes. The workflow receives only repository 
 
 ## Delivery while development stays local
 
-The `Local delivery bundle` job runs only after the aggregate `CI` job succeeds, on a push to `main` or a manual run on `main`. It downloads only this run's named frontend artifact, rejects a digest mismatch, and creates `chronocampus-local-<commit>` containing tracked source, frontend output and a commit identifier. It cannot run from a pull request or after failed tests. See [bundle contents and local installation](delivery.md).
+The `Local delivery bundle` job runs only after the aggregate `CI` job succeeds, on a push to `main` or a manual run on `main`. It downloads only this run's named frontend artifact, rejects a digest mismatch, and creates `chronocampus-local-<commit>` containing tracked source, frontend output and a commit identifier. It cannot run from a pull request or after failed tests. See [bundle contents and local installation](../../delivery.md).
 
 This implements delivery of verified build artifacts. Automatic installation on a developer's computer and deployment to a server are not configured. No persistent self-hosted runner is installed and CI cannot reach the local development database.
 

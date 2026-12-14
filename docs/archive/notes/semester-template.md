@@ -9,7 +9,7 @@ and faculty/group/lecturer authorization still apply at the API boundary.
 ## Phase 0 inventory
 
 The inventory ran before implementation. Complete series keys and irregular dates
-are in [template-phase0.jsonl](template-phase0.jsonl). Counts are series, not lessons.
+are in template-phase0.jsonl. Counts are series, not lessons.
 The calendar and term anchors saved on each version are respected; holidays do
 not restart parity. Partial first weeks only contribute dates actually in the
 teaching periods. This is an assignment pattern inventory, not curriculum validation.
@@ -56,7 +56,7 @@ An inferred change is not evidence of an actual university email announcement.
 
 Occurrence bindings preserve identity when expanding a template; exceptions
 replace the predicted occurrence, including cancellations, and irregular rows
-are added unchanged. [template-reconstruction.json](template-reconstruction.json)
+are added unchanged. template-reconstruction.json
 records exact reconstruction of every stored group/version (1,974 rows including
 historical drafts/publications). This check reads no accounts.
 

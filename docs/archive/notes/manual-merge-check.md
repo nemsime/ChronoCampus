@@ -11,7 +11,7 @@ include deliberate catalog changes and publication of test schedules.
 
 ## 1. Start the application
 
-Follow the [README setup](../README.md#run-locally-on-windows-or-linux). Install backend
+Follow the [README setup](../../../README.md#run-locally-on-windows-or-linux). Install backend
 and frontend dependencies, configure `backend/.env`, and run `alembic upgrade head`.
 Start the native local launcher so the API, generation coordinator,
 mail/maintenance worker, and frontend all run. Open http://localhost:3000 using

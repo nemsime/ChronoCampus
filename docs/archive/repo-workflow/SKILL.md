@@ -9,7 +9,7 @@ Work on your own descriptive branch from updated `main`. Preserve unrelated loca
 
 Before delivery, fetch and update local `main` by fast-forward from `origin/main`. Inspect divergence rather than resetting it. Merge the feature branch into **local** `main` for integration verification; never push that verification merge directly to remote `main`. Use a temporary worktree if switching the active checkout would disturb development services. Include necessary conflict resolutions on the feature branch as well.
 
-Follow the repository [README](../../README.md). For changes spanning both applications, Windows PowerShell checks are:
+Follow the repository [README](../../../README.md). For changes spanning both applications, Windows PowerShell checks are:
 
 ```powershell
 backend/.venv/Scripts/python.exe -m pytest backend/tests -q
