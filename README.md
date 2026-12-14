@@ -209,6 +209,8 @@ docs/               further documentation
 | [Password recovery](docs/password-recovery.md) | Registration and reset emails over SMTP |
 | [Demo data](docs/demo-data.md) | Where each demo dataset comes from |
 
+Development notes, the original project brief and its CSV dataset are kept in the [archive](docs/archive/README.md).
+
 ## Deploying
 
 This is a local demonstration setup, not a production deployment. To host it, build the frontend and serve it and `/api` from one HTTPS address, then set `FRONTEND_URL`, `CORS_ORIGINS` and `COOKIE_SECURE=true`, and configure your university's email domains and SMTP sender.
