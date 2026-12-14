@@ -3,6 +3,8 @@
 import os
 import uuid
 
+from sqlalchemy.exc import OperationalError
+
 from app.core.config import get_settings
 from app.core.shutdown import shutdown_event
 from app.db.session import get_engine
@@ -39,8 +41,15 @@ def main():
     stop = shutdown_event()
     try:
         while not stop.is_set():
-            if not process_once(engine, instance, shutdown=stop):
-                stop.wait(min(5, max(1, settings.job_poll_seconds)))
+            try:
+                if process_once(engine, instance, shutdown=stop):
+                    continue
+            except OperationalError as error:
+                if not error.orig.args or error.orig.args[0] not in ("HYT00", "HYT01"):
+                    raise
+                # Resume polling after an ODBC timeout. The queue owns claim recovery.
+                telemetry.exception_event("coordinator.poll_timeout", error)
+            stop.wait(min(5, max(1, settings.job_poll_seconds)))
     finally:
         worker_heartbeat(engine, instance, "coordinator", status="stopped")
         engine.dispose()
