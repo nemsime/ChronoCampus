@@ -171,8 +171,12 @@ def _ensure_capacity(db, model, lookup, *, capacity, **values):
     return row
 
 
-def populate_synthetic_demo(db, fixture, credentials, *, publish_reference=False):
-    """Install catalogs and workloads. The caller owns the database transaction."""
+def populate_synthetic_demo(db, fixture, credentials, *, publish_reference=False, cohorts=None):
+    """Install catalogs and workloads. The caller owns the database transaction.
+
+    `cohorts` maps the fixture's group ids to existing course groups, which then take
+    the fixture's subgroups and workloads; no faculty or major is created for them.
+    """
     lock_revision(db)
     faculty_rows = {}
 
@@ -185,9 +189,11 @@ def populate_synthetic_demo(db, fixture, credentials, *, publish_reference=False
             faculty_rows[index, copy] = ensure(db, m.Faculty, {"code": code}, name=name)
         return faculty_rows[index, copy]
 
-    faculties = [faculty(index, 0) for index in range(len(FACULTIES))]
     groups = {}
     for row in fixture["groups"]:
+        if cohorts is not None:
+            groups[row["id"]] = cohorts[row["id"]]
+            continue
         code, faculty_index = PROGRAMS[row["program"]]
         copy = row.get("copy", 0)
         form = row["study_form"]
@@ -245,13 +251,14 @@ def populate_synthetic_demo(db, fixture, credentials, *, publish_reference=False
     }
 
     teachers = {}
-    dean_faculties = iter(faculties)
+    # Created on first use, so a fixture without deans adds no synthetic faculty.
+    dean_faculties = (faculty(index, 0) for index in range(len(FACULTIES)))
     created_accounts = 0
     admin_id = None
     for row in fixture["users"]:
         role = row["role"]
         email = f"synthetic-{role}-{row['id']}@example.invalid"
-        faculty = next(dean_faculties, None) if role == "dean" else None
+        dean_faculty = next(dean_faculties, None) if role == "dean" else None
         account = db.scalar(select(m.Account).where(m.Account.email == email))
         if account is None:
             account = _seed_account(
@@ -259,7 +266,7 @@ def populate_synthetic_demo(db, fixture, credentials, *, publish_reference=False
                 course_group_id=groups.get(row.get("course_group_id")),
                 small_group_id=practicals.get(row.get("small_group_id")),
                 lab_group_id=labs.get(row.get("lab_group_id")),
-                faculty_id=faculty.id if faculty else None,
+                faculty_id=dean_faculty.id if dean_faculty else None,
             )
             created_accounts += 1
         elif account.role != role:

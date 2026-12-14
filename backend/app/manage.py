@@ -44,6 +44,11 @@ def main():
         "--copy-students", action="store_true",
         help="Also create the copies' student accounts (slow: every password is hashed)",
     )
+    commands.add_parser(
+        "replace-demo-with-itte",
+        help="Replace the development DB's demo cohorts, timetables, students and rooms "
+        "with the ITTE groups and students, and move the synthetic lessons onto them",
+    )
     admin = commands.add_parser(
         "create-admin",
         help="Create a local administrator without changing existing accounts",
@@ -71,6 +76,15 @@ def main():
             credentials, inputs_only=args.inputs_only, copies=args.copies,
             students=args.copy_students,
         )))
+    elif args.command == "replace-demo-with-itte":
+        from app.itte_demo import seed_itte_demo
+
+        root = Path(__file__).resolve().parents[1]
+        print(json.dumps(seed_itte_demo(
+            root / ".demo-credentials.json",
+            root / ".synthetic-demo-credentials.json",
+            root / ".itte-credentials.json",
+        ), ensure_ascii=False))
     else:
         email = EmailInput(email=args.email).email
         password = getpass("Password (12+ characters): ")
