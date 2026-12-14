@@ -2,6 +2,5 @@
 # Covers Python, TypeScript/React, SQL, PowerShell, Dockerfiles, and config/docs.
 * text=auto eol=lf
 
-# Keep the archived Word source documents and bundled fonts byte-for-byte.
-*.doc binary
+# Keep the bundled fonts byte-for-byte.
 *.ttf binary

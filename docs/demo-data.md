@@ -1,6 +1,6 @@
 # Demonstration data provenance
 
-Nine legacy Word documents were read through Microsoft Word, read-only with macros disabled. No academic-year range establishing current validity was found. They inform structure, not a confirmed current timetable or authoritative curriculum.
+Nine legacy Word documents were read through Microsoft Word, read-only with macros disabled. No academic-year range establishing current validity was found. They inform structure, not a confirmed current timetable or authoritative curriculum. The original documents are not kept in this repository.
 
 | Source | Tables read | Use |
 | --- | ---: | --- |
