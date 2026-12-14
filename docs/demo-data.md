@@ -39,3 +39,46 @@ university-wide access includes other faculties. The current development DB has
 saved draft and published versions ready for review; no new timetable, publication
 or suggestion decision was manufactured for this setup. Credentials stay in
 `backend/.demo-credentials.json` and are never printed in command output.
+
+## Official ITTE groups
+
+`backend/app/fixtures/itte-groups-2026-11.json` lists the ՏՀՏԷ institute's 130
+groups and their students as of 1 November 2026, taken from the institute's roster
+by group (`THTE_hamakazm_10_2026.xlsx`). It keeps only group codes, program, study
+form, year of study and the student totals; no names. Its per-year totals match the
+roster's own total rows (2,592 students). The part-time sheet lists a second
+`ՏՏ418`; every other part-time code starts with `Հ`, so the fixture stores it as
+`ՀՏՏ418` and records the original code.
+
+`python -m app.manage replace-demo-with-itte` replaces the demo data in
+`ChronoCampus_Development` only:
+
+- It deletes the demo (`FIA`, `FCS`) and synthetic (`SYN-*`) faculties with their
+  groups, subgroups, workloads and every timetable that covers them, the seeded
+  `@example.invalid` students of those groups, and the demo seed's teaching centre
+  (building 90, rooms `D001`-`D012` and its "Demo" equipment: with those rooms in the
+  catalog, generation fails even for the synthetic groups). Any other student of a
+  deleted group stays, without a group; deans of the deleted faculties move to
+  `ՏՀՏԷ`. Lecturers, subjects, terms and the synthetic campus stay.
+- It adds the `ՏՀՏԷ` faculty, one major per program, study form and specialty (a
+  bachelor major's code is the specialty number, a master's adds 100) and a course
+  group per roster group with its student count as capacity. Durations: bachelor 4
+  years full-time and 5 part-time, master 2 full-time and 3 part-time. The 16 groups
+  with no students are skipped, since a course group needs a positive capacity.
+  Major names are placeholders such as `ՏՀՏԷ 19 (bachelor, full-time)`.
+- It creates each group's students (2,592), with synthetic names and emails such as
+  `itte.tt619.07@example.invalid` (`Հ` h, `Մ` m, `ՏՏ` tt, `Ս` s), and confirms their
+  enrollment so they see their timetable with student rosters on or off. Their
+  passwords are written to the ignored `backend/.itte-credentials.json`; the deleted
+  students are dropped from the other two credential files.
+- It moves the synthetic curriculum onto twelve groups: software engineering onto
+  `ՏՏ619`-`ՏՏ319`, systems engineering onto computer engineering `ՏՏ621`-`ՏՏ321`, and
+  the part-time years II-V onto `ՀՏՏ520`-`ՀՏՏ220`. A full-time group keeps only as
+  many practical and lab subgroups as it needs for them to stay no larger than the
+  synthetic ones (38 and 27 students), and the other subgroups' lessons are dropped;
+  a part-time group keeps all of its subgroups. Subgroups are split evenly, and
+  students fill them in order. Both timetables then generate completely with the
+  default 60-second search.
+
+Running it again changes nothing; an existing group whose size differs from the
+fixture is reported, not changed.

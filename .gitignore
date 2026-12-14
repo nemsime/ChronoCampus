@@ -87,6 +87,7 @@ logs/
 /monitoring/secrets/
 /backend/.demo-credentials.json
 /backend/.synthetic-demo-credentials.json
+/backend/.itte-credentials.json
 
 # Editor and operating-system files
 .vscode/
