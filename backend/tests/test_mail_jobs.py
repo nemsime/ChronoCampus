@@ -292,7 +292,7 @@ def test_maintenance_is_bounded_and_preserves_active_references(
     database.commit()
     # Cleanup is scheduled once per clock minute. Pin the worker's clock so both runs
     # fall in the same minute even when the test crosses a minute boundary.
-    now = datetime.now(UTC)
+    now = datetime.now(UTC).replace(second=59, microsecond=0)
     monkeypatch.setattr(io_worker, "database_now", lambda db: now)
     process_once(database.get_bind(), "maintenance-io")
     refresh(database)
@@ -303,6 +303,15 @@ def test_maintenance_is_bounded_and_preserves_active_references(
     process_once(database.get_bind(), "maintenance-io")
     refresh(database)
     assert database.scalar(select(func.count()).select_from(UserSession)) == 120
+    assert database.scalar(select(func.count()).select_from(MaintenanceSchedule)) == 1
+
+    now += timedelta(seconds=1)
+    process_once(database.get_bind(), "maintenance-io")
+    refresh(database)
+    assert database.scalar(select(func.count()).select_from(MaintenanceSchedule)) == 2
+    assert database.scalar(select(func.count()).select_from(UserSession)) == 0
+    assert database.scalar(select(MailOutbox)) is not None
+    assert database.scalar(select(ResetToken)) is not None
 
 
 def test_crash_after_file_write_replays_without_duplicate(
