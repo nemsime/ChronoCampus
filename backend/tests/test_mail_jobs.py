@@ -265,7 +265,11 @@ def test_file_replay_uses_one_stable_name(mail_runtime, tmp_path):
     assert not list(tmp_path.glob("*.tmp"))
 
 
-def test_maintenance_is_bounded_and_preserves_active_references(database, mail_runtime):
+def test_maintenance_is_bounded_and_preserves_active_references(
+    database, mail_runtime, monkeypatch
+):
+    from app.jobs import io_worker
+
     queued(database, mail_runtime)
     outbox = database.scalar(select(MailOutbox))
     database.scalar(select(ResetToken)).expires_at = datetime.now(UTC) - timedelta(seconds=1)
@@ -286,6 +290,10 @@ def test_maintenance_is_bounded_and_preserves_active_references(database, mail_r
         )
     )
     database.commit()
+    # Cleanup is scheduled once per clock minute. Pin the worker's clock so both runs
+    # fall in the same minute even when the test crosses a minute boundary.
+    now = datetime.now(UTC)
+    monkeypatch.setattr(io_worker, "database_now", lambda db: now)
     process_once(database.get_bind(), "maintenance-io")
     refresh(database)
     assert database.scalar(select(func.count()).select_from(UserSession)) == 120
